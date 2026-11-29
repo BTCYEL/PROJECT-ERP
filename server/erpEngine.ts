@@ -4,6 +4,7 @@ import { buildThresholdNotification, evaluateIngredientThreshold } from '../src/
 import { buildWeeklyFoodCostSeries } from '../src/lib/financeCharts.ts';
 import { buildPredictiveProcurementPlan, SupplierQuoteOption } from '../src/lib/predictiveProcurement.ts';
 import { getDiscountPresetMeta, isDiscountEligibleCategory } from '../src/lib/posDiscount.ts';
+import { allocatePaymentsForLedger } from '../src/lib/splitPayment.ts';
 
 const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
 const round4 = (n: number) => Math.round((n + Number.EPSILON) * 10000) / 10000;
@@ -584,10 +585,35 @@ export function processSale(
     }
 
     const totalAmount = round2(Math.max(0, subtotal + totalTax));
-    const paidSum = round2((dto.payments || []).reduce((s, p) => s + p.amount, 0));
-    if (paidSum < totalAmount) {
+    const rawPayments = Array.isArray(dto.payments) ? dto.payments : [];
+    const normalizedPayments = rawPayments
+      .map((p) => ({
+        method: String(p?.method || 'CASH').trim().toUpperCase(),
+        amount: round2(Number(p?.amount || 0)),
+        referenceNo: p?.referenceNo ? String(p.referenceNo).trim() : undefined,
+      }))
+      .filter((p) => (totalAmount > 0 ? p.amount > 0 : true));
+
+    if (normalizedPayments.length > 15) {
+      throw new Error('Maximum of 15 split payment tenders allowed per receipt.');
+    }
+
+    const paidSum = round2(normalizedPayments.reduce((s, p) => s + p.amount, 0));
+    if (paidSum + 0.01 < totalAmount) {
       throw new Error(`Payment (${paidSum}) is less than order total (${totalAmount})`);
     }
+
+    const nonCashSum = round2(
+      normalizedPayments.filter((p) => p.method !== 'CASH').reduce((s, p) => s + p.amount, 0),
+    );
+    if (nonCashSum > round2(totalAmount + 0.01)) {
+      throw new Error('Non-cash payment total cannot exceed order total. Use Cash for change.');
+    }
+
+    const finalPayments =
+      normalizedPayments.length > 0
+        ? normalizedPayments
+        : [{ method: String(rawPayments[0]?.method || 'CASH').trim().toUpperCase(), amount: 0, referenceNo: undefined }];
 
     const locCfg = db.prepare('SELECT kds_enabled FROM locations WHERE id = ?').get(dto.locationId) as { kds_enabled?: number } | undefined;
     const initialKdsStatus = locCfg && locCfg.kds_enabled === 0 ? 'COMPLETED' : 'PENDING';
@@ -642,7 +668,7 @@ export function processSale(
     }
 
     const insPay = db.prepare('INSERT INTO payments (id, sale_id, method, amount, reference_no, paid_at) VALUES (?, ?, ?, ?, ?, ?)');
-    for (const p of dto.payments) {
+    for (const p of finalPayments) {
       insPay.run(randomUUID(), saleId, p.method, round2(p.amount), p.referenceNo || null, soldAt);
     }
 
@@ -669,12 +695,16 @@ export function processSale(
         .run(jeId, `JE-POS-${receiptNumber}`, soldAt, `POS Sale ${receiptNumber}`, 'SALE', saleId);
 
       const insJL = db.prepare('INSERT INTO journal_lines (id, journal_entry_id, account_id, debit, credit, memo) VALUES (?, ?, ?, ?, ?, ?)');
-      let rem = totalAmount;
-      for (const p of dto.payments) {
-        if (rem <= 0) break;
-        const settle = round2(Math.min(p.amount, rem));
-        insJL.run(randomUUID(), jeId, p.method === 'CASH' ? cashAcc : bankAcc!, settle, 0, `${p.method} payment`);
-        rem = round2(rem - settle);
+      const settledPayments = allocatePaymentsForLedger(finalPayments, totalAmount);
+      for (const p of settledPayments) {
+        insJL.run(
+          randomUUID(),
+          jeId,
+          p.method === 'CASH' ? cashAcc : bankAcc!,
+          p.settledAmount,
+          0,
+          `${p.method} payment${p.referenceNo ? ` (${p.referenceNo})` : ''}`,
+        );
       }
       const netRev = round2(Math.max(0, subtotal));
       insJL.run(randomUUID(), jeId, revAcc, 0, netRev, 'Food & Beverage Sales');
@@ -693,7 +723,7 @@ export function processSale(
     return {
       ...createdSale,
       items: preparedItems,
-      payments: dto.payments,
+      payments: finalPayments,
     };
   });
 

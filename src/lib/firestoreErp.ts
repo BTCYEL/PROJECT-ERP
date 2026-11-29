@@ -16,12 +16,14 @@ import {
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from './firebase.ts';
 import { isTerminalModeDevice } from './terminalAuth.ts';
+import { isSuperAdminRole, normalizeWorkspaceConnectionMode } from './workspaceConnection.ts';
 import { AuthUser, PERMISSIONS, RoleCode } from '../types/erp.ts';
 import { findScheduleCandidateConflicts, formatOverlapDuration, ShiftWindowLike } from './shiftConflicts.ts';
 import { buildThresholdNotification, evaluateIngredientThreshold } from './inventoryAlerts.ts';
 import { buildWeeklyFoodCostSeries } from './financeCharts.ts';
 import { buildPredictiveProcurementPlan, SupplierQuoteOption } from './predictiveProcurement.ts';
 import { getDiscountPresetMeta, isDiscountEligibleCategory } from './posDiscount.ts';
+import { allocatePaymentsForLedger } from './splitPayment.ts';
 import { isRefundAuthorizerRole, requiresRefundSupervisorPin } from './refundAuth.ts';
 import {
   ALL_HUDDLE_CHANNELS,
@@ -1649,6 +1651,11 @@ function assertOwnerOrSuperAdmin(user: AuthUser) {
   throw new Error('Restricted: Company Owner or Super Admin access only');
 }
 
+function assertSuperAdmin(user: AuthUser) {
+  if (isSuperAdminRole(user.roleCode)) return;
+  throw new Error('Restricted: System User Super Admin role exclusive');
+}
+
 function assertDeviceManagerAccess(user: AuthUser) {
   if (
     user.roleCode === 'SUPER_ADMIN' ||
@@ -2575,12 +2582,37 @@ async function processSaleFirestore(snap: WorkspaceSnapshot, dto: any, user: Aut
   }
 
   const totalAmount = round2(Math.max(0, subtotal + totalTax));
-  const paidSum = round2((dto.payments || []).reduce((s: number, p: any) => s + Number(p.amount || 0), 0));
-  if (paidSum < totalAmount) {
+  const rawPayments = Array.isArray(dto.payments) ? dto.payments : [];
+  const normalizedPayments = rawPayments
+    .map((p: any) => ({
+      method: String(p?.method || 'CASH').trim().toUpperCase(),
+      amount: round2(Number(p?.amount || 0)),
+      referenceNo: p?.referenceNo ? String(p.referenceNo).trim() : null,
+    }))
+    .filter((p: any) => (totalAmount > 0 ? p.amount > 0 : true));
+
+  if (normalizedPayments.length > 15) {
+    throw new Error('Maximum of 15 split payment tenders allowed per receipt.');
+  }
+
+  const paidSum = round2(normalizedPayments.reduce((s: number, p: any) => s + p.amount, 0));
+  if (paidSum + 0.01 < totalAmount) {
     throw new Error(`Payment (${paidSum}) is less than order total (${totalAmount})`);
   }
 
-  const preparedPayments = (dto.payments || []).map((p: any) => ({
+  const nonCashSum = round2(
+    normalizedPayments.filter((p: any) => p.method !== 'CASH').reduce((s: number, p: any) => s + p.amount, 0),
+  );
+  if (nonCashSum > round2(totalAmount + 0.01)) {
+    throw new Error('Non-cash payment total cannot exceed order total. Use Cash for change.');
+  }
+
+  const finalPaymentRows =
+    normalizedPayments.length > 0
+      ? normalizedPayments
+      : [{ method: String(rawPayments[0]?.method || 'CASH').trim().toUpperCase(), amount: 0, referenceNo: null }];
+
+  const preparedPayments = finalPaymentRows.map((p: any) => ({
     id: crypto.randomUUID(),
     method: p.method,
     amount: round2(Number(p.amount)),
@@ -2642,18 +2674,15 @@ async function processSaleFirestore(snap: WorkspaceSnapshot, dto: any, user: Aut
   if (cashAcc && invAcc && revAcc && cogsAcc) {
     const jeId = toDocId(crypto.randomUUID(), snap.uid);
     const lines: any[] = [];
-    let rem = totalAmount;
-    for (const p of preparedPayments) {
-      if (rem <= 0) break;
-      const settle = round2(Math.min(p.amount, rem));
+    const settledPayments = allocatePaymentsForLedger(preparedPayments, totalAmount);
+    for (const p of settledPayments) {
       lines.push({
         id: crypto.randomUUID(),
         accountId: p.method === 'CASH' ? cashAcc : bankAcc!,
-        debit: settle,
+        debit: p.settledAmount,
         credit: 0,
-        memo: `${p.method} payment`,
+        memo: `${p.method} payment${p.referenceNo ? ` (${p.referenceNo})` : ''}`,
       });
-      rem = round2(rem - settle);
     }
     const netRev = round2(Math.max(0, subtotal));
     lines.push({ id: crypto.randomUUID(), accountId: revAcc, debit: 0, credit: netRev, memo: 'Food & Beverage Sales' });
@@ -6695,9 +6724,259 @@ export async function firestoreApiRequest<T = any>(rawPath: string, options: Req
       sales: filteredSales,
       wasteTxns: filteredWaste,
       targetFoodCostPct: avgTarget,
-      locationId: rawLoc && rawLoc !== 'ALL' ? rawLoc : 'ALL',
+      locationId: rawLoc || 'ALL',
       weeks,
     }) as T;
+  }
+
+  if (pathname === '/finance/cash-reconciliation' && method === 'GET') {
+    assertPerm(user, PERMISSIONS.FINANCE_VIEW);
+    const rawLoc = (qs.get('locationId') || '').trim();
+    const locId = rawLoc && rawLoc !== 'ALL' ? toDocId(rawLoc, uid) : '';
+    const from = (qs.get('from') || '').trim();
+    const to = (qs.get('to') || '').trim();
+    const detailLocRaw = (qs.get('detailLocationId') || '').trim();
+    const detailLocId = detailLocRaw && detailLocRaw !== 'ALL' ? toDocId(detailLocRaw, uid) : '';
+    const detailDate = (qs.get('date') || '').trim();
+
+    const todayDate = new Date().toISOString().slice(0, 10);
+    const relevantLocs = snap.locations.filter(
+      (l) => l.type === 'FOOD_TRUCK' && (!locId || l.id === locId || toLogicalId(l.id, uid) === rawLoc),
+    );
+
+    const datesSet = new Set<string>();
+    datesSet.add(todayDate);
+
+    const closings = snap.dailyClosings.filter(
+      (dc) => !locId || dc.locationId === locId || toLogicalId(dc.locationId, uid) === rawLoc,
+    );
+    closings.forEach((c) => c.businessDate && datesSet.add(c.businessDate));
+
+    const sales = snap.sales.filter(
+      (s) => !locId || s.locationId === locId || toLogicalId(s.locationId, uid) === rawLoc,
+    );
+    sales.forEach((s) => s.soldAt && datesSet.add(String(s.soldAt).slice(0, 10)));
+
+    let allDates = Array.from(datesSet).sort((a, b) => b.localeCompare(a));
+    if (from) allDates = allDates.filter((d) => d >= from);
+    if (to) allDates = allDates.filter((d) => d <= to);
+
+    const denominations = [
+      { label: '₱1,000 Bill', value: 1000, type: 'BILL' as const },
+      { label: '₱500 Bill', value: 500, type: 'BILL' as const },
+      { label: '₱200 Bill', value: 200, type: 'BILL' as const },
+      { label: '₱100 Bill', value: 100, type: 'BILL' as const },
+      { label: '₱50 Bill', value: 50, type: 'BILL' as const },
+      { label: '₱20 Bill', value: 20, type: 'BILL' as const },
+      { label: '₱20 Coin', value: 20, type: 'COIN' as const },
+      { label: '₱10 Coin', value: 10, type: 'COIN' as const },
+      { label: '₱5 Coin', value: 5, type: 'COIN' as const },
+      { label: '₱1 Coin', value: 1, type: 'COIN' as const },
+      { label: '₱0.25 Coin', value: 0.25, type: 'COIN' as const },
+    ];
+
+    const records: any[] = [];
+
+    for (const bDate of allDates) {
+      for (const loc of relevantLocs) {
+        const locDocId = loc.id;
+        const locLogicalId = toLogicalId(locDocId, uid);
+        const closing = closings.find(
+          (c) => (c.locationId === locDocId || toLogicalId(c.locationId, uid) === locLogicalId) && c.businessDate === bDate,
+        );
+
+        const daySales = sales.filter(
+          (s) =>
+            (s.locationId === locDocId || toLogicalId(s.locationId, uid) === locLogicalId) &&
+            s.status === 'COMPLETED' &&
+            String(s.soldAt).slice(0, 10) === bDate,
+        );
+
+        const totalSales = round2(daySales.reduce((sum, s) => sum + Number(s.totalAmount || 0), 0));
+        const salesCount = daySales.length;
+
+        // Payment method breakdown
+        const methodMap: Record<string, { amount: number; count: number }> = {};
+        for (const s of daySales) {
+          const payments = s.payments && s.payments.length > 0
+            ? s.payments
+            : [{ method: s.paymentMethod || 'CASH', amount: Number(s.totalAmount || 0) }];
+
+          for (const p of payments) {
+            const m = String(p.method || 'CASH').toUpperCase();
+            if (!methodMap[m]) methodMap[m] = { amount: 0, count: 0 };
+            methodMap[m].amount = round2(methodMap[m].amount + Number(p.amount || 0));
+            methodMap[m].count += 1;
+          }
+        }
+
+        const cashSales = methodMap['CASH'] ? methodMap['CASH'].amount : 0;
+        const nonCashSales = round2(totalSales - cashSales);
+
+        // Cash refunds
+        const dayRefunds = sales.filter(
+          (s) =>
+            (s.locationId === locDocId || toLogicalId(s.locationId, uid) === locLogicalId) &&
+            s.status === 'REFUNDED' &&
+            String(s.soldAt).slice(0, 10) === bDate,
+        );
+        let cashRefunds = 0;
+        for (const r of dayRefunds) {
+          const payments = r.payments && r.payments.length > 0
+            ? r.payments
+            : [{ method: r.paymentMethod || 'CASH', amount: Number(r.totalAmount || 0) }];
+          for (const p of payments) {
+            if (String(p.method).toUpperCase() === 'CASH') {
+              cashRefunds = round2(cashRefunds + Number(p.amount || 0));
+            }
+          }
+        }
+
+        // Petty cash paid out
+        const pettyCashPaidOut = round2(
+          snap.expenses
+            .filter(
+              (e) =>
+                (e.locationId === locDocId || toLogicalId(e.locationId, uid) === locLogicalId) &&
+                e.paidFromPettyCash &&
+                String(e.expenseDate).slice(0, 10) === bDate,
+            )
+            .reduce((sum, e) => sum + Number(e.amount || 0), 0),
+        );
+
+        const openingFloat = closing ? Number(closing.openingFloat || 0) : 3000;
+        const expectedCash = closing
+          ? Number(closing.expectedCash)
+          : round2(openingFloat + cashSales - cashRefunds - pettyCashPaidOut);
+
+        const isClosed = Boolean(closing);
+        const actualCash = isClosed ? Number(closing.actualCash) : null;
+        const variance = isClosed ? round2(actualCash! - expectedCash) : null;
+
+        let varianceStatus: 'BALANCED' | 'SHORTAGE' | 'OVERAGE' | 'OPEN' = 'OPEN';
+        if (isClosed) {
+          if (Math.abs(variance!) < 0.01) varianceStatus = 'BALANCED';
+          else if (variance! < -0.01) varianceStatus = 'SHORTAGE';
+          else varianceStatus = 'OVERAGE';
+        }
+
+        const discrepancyPercent =
+          expectedCash > 0 && variance !== null
+            ? round2((Math.abs(variance) / expectedCash) * 100)
+            : 0;
+
+        let transactionsDetail: any[] | undefined = undefined;
+        if (detailLocId && (detailLocId === locDocId || toLogicalId(detailLocId, uid) === locLogicalId) && detailDate === bDate) {
+          const detailSales = sales
+            .filter(
+              (s) =>
+                (s.locationId === locDocId || toLogicalId(s.locationId, uid) === locLogicalId) &&
+                String(s.soldAt).slice(0, 10) === bDate,
+            )
+            .sort((a, b) => String(b.soldAt).localeCompare(String(a.soldAt)));
+
+          transactionsDetail = detailSales.map((s) => {
+            const cashier = snap.employees.find(
+              (e) => e.id === s.cashierId || toLogicalId(e.id, uid) === toLogicalId(s.cashierId, uid),
+            );
+            return {
+              id: toLogicalId(s.id, uid),
+              receiptNumber: s.receiptNumber,
+              soldAt: s.soldAt,
+              cashierName: cashier?.fullName || 'Cashier',
+              totalAmount: Number(s.totalAmount || 0),
+              payments: (s.payments || [{ method: s.paymentMethod || 'CASH', amount: Number(s.totalAmount || 0) }]).map(
+                (p: any) => ({
+                  method: p.method,
+                  amount: Number(p.amount),
+                  referenceNo: p.referenceNo || null,
+                }),
+              ),
+              itemCount: (s.items || []).reduce((sum: number, it: any) => sum + Number(it.quantity || 1), 0) || 1,
+            };
+          });
+        }
+
+        const closedEmployee = closing?.closedBy
+          ? snap.employees.find(
+              (e) => e.id === closing.closedBy || toLogicalId(e.id, uid) === toLogicalId(closing.closedBy, uid),
+            )
+          : null;
+
+        if (isClosed || totalSales > 0 || pettyCashPaidOut > 0 || bDate === todayDate) {
+          records.push({
+            id: closing ? toLogicalId(closing.id, uid) : `open_${locLogicalId}_${bDate}`,
+            locationId: locLogicalId,
+            locationName: loc.name,
+            businessDate: bDate,
+            isClosed,
+            openingFloat,
+            totalSales,
+            cashSales,
+            nonCashSales,
+            cashRefunds,
+            pettyCashPaidOut,
+            expectedCash,
+            actualCash,
+            variance,
+            varianceStatus,
+            discrepancyPercent,
+            salesCount,
+            closedBy: closing ? toLogicalId(closing.closedBy, uid) : null,
+            closedByName: closedEmployee?.fullName || null,
+            closedAt: closing?.closedAt || null,
+            notes: closing?.notes || null,
+            transactionsSummary: Object.entries(methodMap).map(([m, data]) => ({
+              method: m,
+              amount: data.amount,
+              count: data.count,
+            })),
+            transactionsDetail,
+          });
+        }
+      }
+    }
+
+    const closedRecords = records.filter((r) => r.isClosed);
+    const shortageRecords = closedRecords.filter((r) => r.varianceStatus === 'SHORTAGE');
+    const overageRecords = closedRecords.filter((r) => r.varianceStatus === 'OVERAGE');
+    const balancedRecords = closedRecords.filter((r) => r.varianceStatus === 'BALANCED');
+
+    const totalSales = round2(records.reduce((s, r) => s + r.totalSales, 0));
+    const totalCashSales = round2(records.reduce((s, r) => s + r.cashSales, 0));
+    const totalNonCashSales = round2(records.reduce((s, r) => s + r.nonCashSales, 0));
+    const totalExpectedCash = round2(closedRecords.reduce((s, r) => s + r.expectedCash, 0));
+    const totalActualCash = round2(closedRecords.reduce((s, r) => s + (r.actualCash || 0), 0));
+    const netVariance = round2(totalActualCash - totalExpectedCash);
+    const totalShortage = round2(shortageRecords.reduce((s, r) => s + Math.abs(r.variance || 0), 0));
+    const totalOverage = round2(overageRecords.reduce((s, r) => s + (r.variance || 0), 0));
+
+    const kpis = {
+      totalSales,
+      totalCashSales,
+      totalNonCashSales,
+      totalExpectedCash,
+      totalActualCash,
+      netVariance,
+      totalShortage,
+      totalOverage,
+      shortageCount: shortageRecords.length,
+      overageCount: overageRecords.length,
+      balancedCount: balancedRecords.length,
+      openCount: records.filter((r) => !r.isClosed).length,
+      totalDays: records.length,
+      closedDays: closedRecords.length,
+      accuracyRate: closedRecords.length > 0 ? round2((balancedRecords.length / closedRecords.length) * 100) : 100,
+    };
+
+    const todayDrawer = records.find((r) => r.businessDate === todayDate && (!locId || r.locationId === rawLoc)) || records[0] || null;
+
+    return {
+      records,
+      kpis,
+      todayDrawer,
+      denominations,
+    } as T;
   }
 
   if (pathname === '/finance/expenses' && method === 'POST') {
@@ -10683,6 +10962,21 @@ export async function firestoreApiRequest<T = any>(rawPath: string, options: Req
     });
     invalidateWorkspaceCache();
     return { ok: true } as T;
+  }
+
+  if (pathname === '/settings/workspace-connection' && method === 'PUT') {
+    assertSuperAdmin(user);
+    const nextMode = normalizeWorkspaceConnectionMode(body?.connectionMode);
+    const defaultStationEmail = String(body?.defaultStationEmail || '').trim().toLowerCase().slice(0, 200);
+    const defaultLocationId = String(body?.defaultLocationId || '').trim().slice(0, 128);
+    await addAuditLog(uid, user.id, user.fullName, 'UPDATE_WORKSPACE_CONNECTION_MODE', 'WorkspaceConfig', 'workspace_connection_mode', {
+      connectionMode: nextMode,
+      defaultStationEmail: defaultStationEmail || null,
+      defaultLocationId: defaultLocationId || null,
+      accessKeyUpdated: Boolean(body?.newAccessKey),
+    });
+    invalidateWorkspaceCache();
+    return { ok: true, connectionMode: nextMode } as T;
   }
 
   throw new Error(`Unsupported operation: ${method} ${pathname}`);

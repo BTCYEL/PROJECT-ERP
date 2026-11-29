@@ -28,6 +28,7 @@ import {
   Unlink,
   CheckCircle2,
   AlertCircle,
+  Cloud,
 } from 'lucide-react';
 import { ThemeToggle } from './ThemeToggle.tsx';
 import { apiFetch } from '../lib/api.ts';
@@ -66,8 +67,10 @@ import {
   TerminalServerStatus,
   unpairTerminalDevice,
   updateTerminalStationConfig,
+  updateWorkspaceConnectionConfig,
   verifyTerminalAccessKey,
 } from '../lib/terminalAuth.ts';
+import { isSuperAdminRole, WorkspaceConnectionMode } from '../lib/workspaceConnection.ts';
 import { AuthUser } from '../types/erp.ts';
 
 interface Props {
@@ -169,12 +172,15 @@ export function SettingsUserControlModule({
   terminalStatus: propTerminalStatus = null,
   onTerminalStateChanged,
 }: Props) {
+  const isSuperAdmin = isSuperAdminRole(currentUser.roleCode);
   const canManageUsers = currentUser.roleCode === 'SUPER_ADMIN' || currentUser.roleCode === 'BUSINESS_OWNER';
   const canManageAllDevices =
     canManageUsers ||
     currentUser.roleCode === 'OPERATIONS_MANAGER' ||
     currentUser.roleCode === 'FOOD_TRUCK_MANAGER';
-  const [activeSection, setActiveSection] = useState<'users' | 'devices'>(() => (canManageUsers ? 'users' : 'devices'));
+  const [activeSection, setActiveSection] = useState<'users' | 'devices' | 'workspace'>(() =>
+    canManageUsers ? 'users' : 'devices',
+  );
 
   const [data, setData] = useState<{ users: any[]; roles: any[]; locations: any[] } | null>(null);
   const [devicesData, setDevicesData] = useState<{ devices: RegisteredDeviceRow[]; locations: any[] } | null>(null);
@@ -226,6 +232,16 @@ export function SettingsUserControlModule({
   const [showAccessKey, setShowAccessKey] = useState(false);
   const [deviceActionId, setDeviceActionId] = useState<string | null>(null);
   const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
+
+  // Super Admin Exclusive Cloud Workspace Connection Mode State
+  const [workspaceModeDraft, setWorkspaceModeDraft] = useState<WorkspaceConnectionMode>('PAIRED_ONLY');
+  const [workspaceStationEmail, setWorkspaceStationEmail] = useState('');
+  const [workspaceLocationId, setWorkspaceLocationId] = useState('');
+  const [workspaceNewAccessKey, setWorkspaceNewAccessKey] = useState('');
+  const [showWorkspaceAccessKey, setShowWorkspaceAccessKey] = useState(false);
+  const [superAdminVerifyMode, setSuperAdminVerifyMode] = useState<'password' | 'pin'>('password');
+  const [superAdminVerifySecret, setSuperAdminVerifySecret] = useState('');
+  const [savingWorkspaceConfig, setSavingWorkspaceConfig] = useState(false);
 
   // Thermal Printer Discovery (Bluetooth & Network) & Mapping State
   const [printerConnectionTab, setPrinterConnectionTab] = useState<PrinterConnectionType>(() => {
@@ -304,6 +320,9 @@ export function SettingsUserControlModule({
       setDevicesData(devicesRes);
       setLocalTerminalStatus(termStat);
       setLocalTerminalMode(isTerminalModeDevice());
+      setWorkspaceModeDraft(termStat.connectionMode === 'AUTO_CONNECT' ? 'AUTO_CONNECT' : 'PAIRED_ONLY');
+      setWorkspaceStationEmail(termStat.stationEmail || '');
+      setWorkspaceLocationId(termStat.stationLocationId || '');
     } catch (e: any) {
       setErr(e.message || 'Unable to load Settings data');
     }
@@ -724,6 +743,76 @@ export function SettingsUserControlModule({
       setErr(e.message || 'Unable to remove POS device');
     } finally {
       setDeviceActionId(null);
+    }
+  };
+
+  const handleSaveWorkspaceConnection = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSuperAdmin) {
+      setErr('Restricted: System User Super Admin role exclusive');
+      return;
+    }
+    setErr('');
+    setMsg('');
+
+    const verifySecret = superAdminVerifySecret.trim();
+    if (!verifySecret) {
+      setErr(`Enter your Super Admin ${superAdminVerifyMode === 'pin' ? 'Shift PIN' : 'Password'} to apply Cloud Workspace changes`);
+      return;
+    }
+
+    const cleanNewAccessKey = workspaceNewAccessKey.trim();
+    if (cleanNewAccessKey && (cleanNewAccessKey.length < 6 || cleanNewAccessKey.length > 128)) {
+      setErr('Setup pairing passcode must be 6 to 128 characters');
+      return;
+    }
+
+    setSavingWorkspaceConfig(true);
+    try {
+      // 1. Re-authenticate the active Super Admin account in Firestore
+      await apiFetch('/auth/unlock', {
+        method: 'POST',
+        body: JSON.stringify({
+          userId: currentUser.id,
+          mode: superAdminVerifyMode,
+          secret: verifySecret,
+        }),
+      });
+
+      // 2. Enforce SUPER_ADMIN role in Firestore ERP and write immutable Audit Log
+      await apiFetch('/settings/workspace-connection', {
+        method: 'PUT',
+        body: JSON.stringify({
+          connectionMode: workspaceModeDraft,
+          defaultStationEmail: workspaceStationEmail.trim().toLowerCase(),
+          defaultLocationId: workspaceLocationId.trim(),
+          newAccessKey: cleanNewAccessKey || undefined,
+        }),
+      });
+
+      // 3. Persist server-wide connection behavior for pre-auth device boots
+      const updated = await updateWorkspaceConnectionConfig({
+        connectionMode: workspaceModeDraft,
+        defaultStationEmail: workspaceStationEmail.trim().toLowerCase(),
+        defaultLocationId: workspaceLocationId.trim(),
+        ...(cleanNewAccessKey ? { newAccessKey: cleanNewAccessKey } : {}),
+      });
+
+      setLocalTerminalStatus(updated);
+      setLocalTerminalMode(isTerminalModeDevice());
+      setWorkspaceNewAccessKey('');
+      setSuperAdminVerifySecret('');
+      await onTerminalStateChanged?.(false);
+
+      setMsg(
+        updated.connectionMode === 'AUTO_CONNECT'
+          ? 'Cloud Workspace set to Always Connected mode. New devices will connect automatically and land on Operator Sign In.'
+          : 'Cloud Workspace set to Paired Devices & Google Sign-In mode. New devices require Google login or TERMINAL_ACCESS_KEY pairing.',
+      );
+    } catch (e: any) {
+      setErr(e?.message || 'Unable to update Cloud Workspace configuration');
+    } finally {
+      setSavingWorkspaceConfig(false);
     }
   };
 
@@ -1220,6 +1309,11 @@ export function SettingsUserControlModule({
                 <Shield className="w-5 h-5 text-slate-700 dark:text-slate-200" />
                 User Control &amp; Role Permissions
               </>
+            ) : activeSection === 'workspace' && isSuperAdmin ? (
+              <>
+                <Cloud className="w-5 h-5 text-slate-700 dark:text-slate-200" />
+                Cloud Workspace Auto-Connect
+              </>
             ) : (
               <>
                 <Tablet className="w-5 h-5 text-slate-700 dark:text-slate-200" />
@@ -1230,15 +1324,17 @@ export function SettingsUserControlModule({
           <p className="text-sm text-slate-500 dark:text-slate-400">
             {activeSection === 'users'
               ? 'Exclusive to Company Owner & Super Admin · Manage login credentials, Operator Shift PINs, lockouts, and role avatars'
-              : canManageAllDevices
-                ? 'Link POS tablets by hardware UUID and scan/map networked ESC/POS thermal receipt printers'
-                : 'Scan your local network and map a networked ESC/POS thermal receipt printer to this POS terminal'}
+              : activeSection === 'workspace' && isSuperAdmin
+                ? 'Exclusive to System User Super Admin · Choose whether new devices auto-connect or require manual pairing'
+                : canManageAllDevices
+                  ? 'Link POS tablets by hardware UUID and scan/map networked ESC/POS thermal receipt printers'
+                  : 'Scan your local network and map a networked ESC/POS thermal receipt printer to this POS terminal'}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           {canManageUsers && (
-            <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1">
+            <div className="inline-flex flex-wrap rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1 gap-1">
               <button
                 type="button"
                 onClick={() => {
@@ -1265,6 +1361,21 @@ export function SettingsUserControlModule({
               >
                 <Tablet className="w-3.5 h-3.5" /> Devices &amp; Printers ({devicesList.length})
               </button>
+              {isSuperAdmin && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setErr('');
+                    setMsg('');
+                    setActiveSection('workspace');
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                    activeSection === 'workspace' ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-950' : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  <Cloud className="w-3.5 h-3.5" /> Cloud Workspace
+                </button>
+              )}
             </div>
           )}
 
@@ -1276,7 +1387,7 @@ export function SettingsUserControlModule({
             >
               <Plus className="w-4 h-4" /> Add System User
             </button>
-          ) : canManageAllDevices ? (
+          ) : activeSection === 'devices' && canManageAllDevices ? (
             <button
               type="button"
               onClick={() => openPairModal(false)}
@@ -2370,6 +2481,307 @@ export function SettingsUserControlModule({
             </>
           )}
         </>
+      )}
+
+      {activeSection === 'workspace' && isSuperAdmin && (
+        <form onSubmit={handleSaveWorkspaceConnection} className="space-y-5">
+          {/* Super Admin Exclusive Banner & Live Status */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 dark:border-slate-800 pb-4">
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                  <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-50">
+                    Global Cloud Workspace Connection Policy
+                  </h2>
+                  <span className="rounded-md border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 px-2 py-0.5 text-[11px] font-mono font-semibold text-slate-800 dark:text-slate-100">
+                    SUPER_ADMIN EXCLUSIVE
+                  </span>
+                </div>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Control how new tablets, laptops, or phones connect to Cloud Firestore before Operator Sign In.
+                </p>
+              </div>
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold ${
+                  localTerminalStatus?.connectionMode === 'AUTO_CONNECT'
+                    ? 'border-emerald-200 dark:border-emerald-700/80 bg-emerald-50 dark:bg-emerald-950/45 text-emerald-800 dark:text-emerald-300'
+                    : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-800 dark:text-slate-200'
+                }`}
+              >
+                <Cloud className="w-3.5 h-3.5" />
+                Active: {localTerminalStatus?.connectionMode === 'AUTO_CONNECT' ? 'Always Connected' : 'Paired & Google Sign-In'}
+              </span>
+            </div>
+
+            {/* Readiness Diagnostics */}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/70 p-3">
+                <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Silent Firebase Service Account</p>
+                <div className="mt-1 flex items-center gap-1.5">
+                  {localTerminalStatus?.credentialsConfigured ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  ) : (
+                    <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                  )}
+                  <span className="text-xs font-semibold text-slate-900 dark:text-slate-50">
+                    {localTerminalStatus?.credentialsConfigured ? 'Configured in Server Secrets' : 'Not Configured Yet'}
+                  </span>
+                </div>
+                <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  Uses server <span className="font-mono">TERMINAL_SERVICE_EMAIL</span> &amp; <span className="font-mono">PASSWORD</span>
+                </p>
+              </div>
+
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/70 p-3">
+                <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Terminal Pairing Passcode</p>
+                <div className="mt-1 flex items-center gap-1.5">
+                  {localTerminalStatus?.accessKeyConfigured ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  ) : (
+                    <AlertCircle className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" />
+                  )}
+                  <span className="text-xs font-semibold text-slate-900 dark:text-slate-50">
+                    {localTerminalStatus?.accessKeySource === 'ENV'
+                      ? 'Locked by ENV Secret'
+                      : localTerminalStatus?.accessKeySource === 'SETUP_KEY'
+                        ? 'Configured (Setup Key)'
+                        : 'Not Set Yet'}
+                  </span>
+                </div>
+                <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  Required only when pairing devices in <span className="font-mono">PAIRED_ONLY</span> mode
+                </p>
+              </div>
+
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/70 p-3">
+                <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Operator Sign-In Enforcement</p>
+                <div className="mt-1 flex items-center gap-1.5">
+                  <Lock className="w-4 h-4 text-slate-700 dark:text-slate-200 shrink-0" />
+                  <span className="text-xs font-semibold text-slate-900 dark:text-slate-50">Always Required</span>
+                </div>
+                <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  Staff always sign in with personal Shift PIN or Work Password
+                </p>
+              </div>
+            </div>
+
+            {!localTerminalStatus?.credentialsConfigured && (
+              <div className="rounded-lg border border-amber-200 dark:border-amber-700/80 bg-amber-50 dark:bg-amber-950/45 p-3.5 text-xs text-amber-900 dark:text-amber-200 space-y-1">
+                <p className="font-semibold flex items-center gap-1.5">
+                  <AlertCircle className="w-4 h-4 shrink-0" /> Action Needed for Automatic Silent Connection
+                </p>
+                <p>
+                  To allow new browsers or terminals to auto-connect without clicking Google Sign-In, enable{' '}
+                  <span className="font-semibold">Email/Password sign-in</span> in Firebase Authentication and set{' '}
+                  <span className="font-mono">TERMINAL_SERVICE_EMAIL</span> and{' '}
+                  <span className="font-mono">TERMINAL_SERVICE_PASSWORD</span> in your app environment secrets.
+                </p>
+              </div>
+            )}
+
+            {/* Dual Mode Selector Cards */}
+            <div className="space-y-2">
+              <label className="block text-xs font-semibold text-slate-800 dark:text-slate-100">
+                Select Workspace Connection Behavior
+              </label>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <button
+                  type="button"
+                  onClick={() => setWorkspaceModeDraft('PAIRED_ONLY')}
+                  className={`text-left rounded-xl border p-4 transition-colors space-y-2 ${
+                    workspaceModeDraft === 'PAIRED_ONLY'
+                      ? 'border-slate-900 dark:border-slate-100 bg-slate-50 dark:bg-slate-800/90 ring-1 ring-slate-900 dark:ring-slate-100'
+                      : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-slate-900 dark:text-slate-50 flex items-center gap-1.5">
+                      <Shield className="w-4 h-4 text-slate-700 dark:text-slate-200" />
+                      Paired Devices &amp; Google Sign-In
+                    </span>
+                    <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">PAIRED_ONLY</span>
+                  </div>
+                  <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                    New devices must authenticate once with <span className="font-semibold">Continue with Google</span> or pair with the{' '}
+                    <span className="font-mono">TERMINAL_ACCESS_KEY</span> passcode. Best for strict device-by-device authorization.
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setWorkspaceModeDraft('AUTO_CONNECT')}
+                  className={`text-left rounded-xl border p-4 transition-colors space-y-2 ${
+                    workspaceModeDraft === 'AUTO_CONNECT'
+                      ? 'border-slate-900 dark:border-slate-100 bg-slate-50 dark:bg-slate-800/90 ring-1 ring-slate-900 dark:ring-slate-100'
+                      : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-slate-900 dark:text-slate-50 flex items-center gap-1.5">
+                      <Cloud className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                      Always Connected Cloud Workspace
+                    </span>
+                    <span className="text-[11px] font-mono text-emerald-700 dark:text-emerald-400">AUTO_CONNECT</span>
+                  </div>
+                  <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                    Any new browser or food truck tablet automatically connects to the Cloud Workspace silently on load and goes straight to{' '}
+                    <span className="font-semibold">Operator Sign In</span> (Shift PIN / Password). Zero manual device pairing.
+                  </p>
+                </button>
+              </div>
+            </div>
+
+            {/* Station Defaults & Pairing Passcode */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-200 mb-1">
+                  Default Station Location Pre-Fill (Optional)
+                </label>
+                <select
+                  value={workspaceLocationId}
+                  onChange={(e) => setWorkspaceLocationId(e.target.value)}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 py-2 text-xs"
+                >
+                  <option value="">All Locations</option>
+                  {availableLocations.map((l) => (
+                    <option key={l.id} value={l.id}>{l.name}</option>
+                  ))}
+                </select>
+                <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  Pre-selects the location filter on new browsers at Operator Shift PIN login.
+                </p>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-200 mb-1">
+                  Default Station Work Email Pre-Fill (Optional)
+                </label>
+                <input
+                  type="email"
+                  placeholder="e.g. cashier@maximusbbq.ph"
+                  value={workspaceStationEmail}
+                  onChange={(e) => setWorkspaceStationEmail(e.target.value)}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-mono"
+                />
+                <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  Pre-fills Work Email on new terminals while still requiring the operator&apos;s password.
+                </p>
+              </div>
+            </div>
+
+            {localTerminalStatus?.accessKeySource !== 'ENV' && (
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-200 mb-1">
+                  {localTerminalStatus?.accessKeyConfigured
+                    ? 'Rotate Terminal Setup Passcode (Optional)'
+                    : 'Set Terminal Setup Passcode (Optional, min. 6 chars)'}
+                </label>
+                <div className="relative max-w-md">
+                  <input
+                    type={showWorkspaceAccessKey ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    minLength={6}
+                    maxLength={128}
+                    placeholder={
+                      localTerminalStatus?.accessKeyConfigured
+                        ? 'Leave blank to keep existing passcode'
+                        : 'Enter new setup passcode (6+ characters)'
+                    }
+                    value={workspaceNewAccessKey}
+                    onChange={(e) => setWorkspaceNewAccessKey(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 pl-3 pr-9 py-2 text-xs font-mono"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowWorkspaceAccessKey((prev) => !prev)}
+                    aria-label={showWorkspaceAccessKey ? 'Hide setup passcode' : 'Show setup passcode'}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                  >
+                    {showWorkspaceAccessKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Super Admin Credential Re-Verification */}
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/70 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-xs font-semibold text-slate-900 dark:text-slate-50 flex items-center gap-1.5">
+                    <KeyRound className="w-3.5 h-3.5 text-slate-700 dark:text-slate-200" />
+                    Confirm Super Admin Identity to Apply
+                  </p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Re-verify <span className="font-semibold text-slate-700 dark:text-slate-200">{currentUser.fullName}</span> before changing workspace-wide connection settings.
+                  </p>
+                </div>
+                <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSuperAdminVerifyMode('password');
+                      setSuperAdminVerifySecret('');
+                    }}
+                    className={`rounded-md px-2.5 py-1 text-[11px] font-semibold ${
+                      superAdminVerifyMode === 'password'
+                        ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-950'
+                        : 'text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    Password
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSuperAdminVerifyMode('pin');
+                      setSuperAdminVerifySecret('');
+                    }}
+                    className={`rounded-md px-2.5 py-1 text-[11px] font-semibold ${
+                      superAdminVerifyMode === 'pin'
+                        ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-950'
+                        : 'text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    Shift PIN
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="password"
+                  required
+                  inputMode={superAdminVerifyMode === 'pin' ? 'numeric' : 'text'}
+                  maxLength={superAdminVerifyMode === 'pin' ? 6 : 128}
+                  autoComplete="current-password"
+                  placeholder={
+                    superAdminVerifyMode === 'pin'
+                      ? 'Enter your 4–6 digit Super Admin Shift PIN'
+                      : 'Enter your Super Admin Password'
+                  }
+                  value={superAdminVerifySecret}
+                  onChange={(e) =>
+                    setSuperAdminVerifySecret(
+                      superAdminVerifyMode === 'pin'
+                        ? e.target.value.replace(/\D/g, '').slice(0, 6)
+                        : e.target.value,
+                    )
+                  }
+                  className="flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-mono"
+                />
+                <button
+                  type="submit"
+                  disabled={savingWorkspaceConfig || !superAdminVerifySecret.trim()}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-slate-900 dark:bg-slate-100 px-4 py-2 text-xs font-semibold text-white dark:text-slate-950 hover:bg-slate-800 dark:hover:bg-white disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  <ShieldCheck className="w-4 h-4" />
+                  {savingWorkspaceConfig ? 'Saving Policy...' : 'Save Cloud Workspace Mode'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </form>
       )}
 
       {/* User Create / Edit Modal */}

@@ -22,8 +22,9 @@ import {
   ChevronUp,
 } from 'lucide-react';
 import { apiFetch, downloadCsv, formatNum, formatPHP } from '../lib/api.ts';
-import { LocationRow } from '../types/erp.ts';
+import { AuthUser, LocationRow } from '../types/erp.ts';
 import { FinanceWeeklyCostChart } from './FinanceWeeklyCostChart.tsx';
+import { CashDrawerReconciliationReport } from './CashDrawerReconciliationReport.tsx';
 import { getWasteReasonLabel } from '../lib/wasteManagement.ts';
 
 interface Props {
@@ -32,6 +33,7 @@ interface Props {
   activeLocationId?: string;
   quickAction?: { action: string; nonce: number } | null;
   onQuickActionHandled?: () => void;
+  currentUser?: AuthUser | null;
 }
 
 const getTodayLocalDate = () => {
@@ -39,8 +41,15 @@ const getTodayLocalDate = () => {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 };
 
-export function FinanceAndCostingModule({ mode, locations, activeLocationId = 'ALL', quickAction, onQuickActionHandled }: Props) {
-  const [finTab, setFinTab] = useState<'expenses' | 'closing' | 'ledger' | 'statements' | 'tax'>('expenses');
+export function FinanceAndCostingModule({
+  mode,
+  locations,
+  activeLocationId = 'ALL',
+  quickAction,
+  onQuickActionHandled,
+  currentUser,
+}: Props) {
+  const [finTab, setFinTab] = useState<'reconciliation' | 'expenses' | 'closing' | 'ledger' | 'statements' | 'tax'>('reconciliation');
   const [finData, setFinData] = useState<any>(null);
   const [costData, setCostData] = useState<any>(null);
   const [costingTab, setCostingTab] = useState<'recipes' | 'ingredients' | 'waste-logs' | 'engineering'>('recipes');
@@ -125,6 +134,9 @@ export function FinanceAndCostingModule({ mode, locations, activeLocationId = 'A
       onQuickActionHandled?.();
     } else if (quickAction.action === 'daily-closing') {
       setFinTab('closing');
+      onQuickActionHandled?.();
+    } else if (quickAction.action === 'cash-reconciliation' || quickAction.action === 'reconciliation') {
+      setFinTab('reconciliation');
       onQuickActionHandled?.();
     }
   }, [mode, quickAction]);
@@ -1122,6 +1134,7 @@ export function FinanceAndCostingModule({ mode, locations, activeLocationId = 'A
 
       <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg border border-slate-200 dark:border-slate-800 w-fit">
         {([
+          { id: 'reconciliation', label: 'Cash Drawer Reconciliation' },
           { id: 'expenses', label: 'Expenses & Petty Cash' },
           { id: 'closing', label: 'Daily Closing (Workflow C)' },
           { id: 'statements', label: 'P&L & Balance Sheet' },
@@ -1139,6 +1152,19 @@ export function FinanceAndCostingModule({ mode, locations, activeLocationId = 'A
           </button>
         ))}
       </div>
+
+      {finTab === 'reconciliation' && (
+        <CashDrawerReconciliationReport
+          locations={locations}
+          activeLocationId={activeLocationId}
+          currentUser={currentUser}
+          onNavigateToClosing={(locId, date) => {
+            if (locId) setClosingForm((f) => ({ ...f, locationId: locId }));
+            if (date) setClosingForm((f) => ({ ...f, businessDate: date }));
+            setFinTab('closing');
+          }}
+        />
+      )}
 
       {finTab === 'expenses' && (
         <div className="space-y-6">
@@ -1238,7 +1264,24 @@ export function FinanceAndCostingModule({ mode, locations, activeLocationId = 'A
       )}
 
       {finTab === 'closing' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        <div className="space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-xl border border-blue-200 dark:border-blue-900/60 bg-blue-50/70 dark:bg-blue-950/30 text-xs text-blue-900 dark:text-blue-200">
+            <div>
+              <p className="font-semibold text-xs sm:text-sm">Manager Cash Drawer Reconciliation Report</p>
+              <p className="text-blue-700 dark:text-blue-300 text-[11px] sm:text-xs">
+                Compare daily POS gross sales against actual cash counted in register drawers, inspect shortages &amp; overages, and count PHP denominations.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setFinTab('reconciliation')}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-medium text-xs whitespace-nowrap self-start sm:self-auto transition-colors shadow-sm"
+            >
+              Open Reconciliation Report &rarr;
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           <form onSubmit={submitClosing} className="lg:col-span-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-3">
             <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-50 flex items-center gap-2">
               <Lock className="w-4 h-4 text-slate-700 dark:text-slate-200" /> Close Business Day (Cash Reconciliation)
@@ -1304,7 +1347,8 @@ export function FinanceAndCostingModule({ mode, locations, activeLocationId = 'A
             </table>
           </div>
         </div>
-      )}
+      </div>
+    )}
 
       {finTab === 'statements' && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">

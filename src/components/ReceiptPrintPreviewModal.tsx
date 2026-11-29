@@ -1275,7 +1275,9 @@ export const ReceiptPrintPreviewModal: React.FC<ReceiptPrintPreviewModalProps> =
 
                 {/* Payments Section */}
                 <div className="space-y-0.5 text-[10.5px]">
-                  <div className="text-[10px] font-bold text-stone-500 uppercase">Payments</div>
+                  <div className="text-[10px] font-bold text-stone-500 uppercase">
+                    {payments.length > 1 ? `Split Payments (${payments.length})` : 'Payments'}
+                  </div>
                   {payments.length > 0 ? (
                     payments.map((p: any, idx: number) => (
                       <div key={idx} className="flex justify-between">
@@ -1290,6 +1292,12 @@ export const ReceiptPrintPreviewModal: React.FC<ReceiptPrintPreviewModalProps> =
                     <div className="flex justify-between">
                       <span>CASH:</span>
                       <span>{formatPHP(totalDue)}</span>
+                    </div>
+                  )}
+                  {(payments.length > 1 || changeDue > 0) && (
+                    <div className="flex justify-between font-semibold text-stone-800 pt-0.5 border-t border-dotted border-stone-300">
+                      <span>TOTAL TENDERED:</span>
+                      <span>{formatPHP(totalPaid)}</span>
                     </div>
                   )}
                   {changeDue > 0 && (

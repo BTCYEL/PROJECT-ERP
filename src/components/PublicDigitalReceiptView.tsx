@@ -125,6 +125,9 @@ export function PublicDigitalReceiptView({
         (p) =>
           `Paid via ${formatPaymentMethodLabel(p.method)}${p.referenceNo ? ` (${p.referenceNo})` : ''}: ${formatPHP(p.amount)}`,
       ),
+      ...(receipt.payments.length > 1 || changeDue > 0
+        ? [`Total Tendered: ${formatPHP(totalPaid)}`]
+        : []),
       ...(changeDue > 0 ? [`Change: ${formatPHP(changeDue)}`] : []),
       'Thank you for dining with Maximus Barbecue!',
     ].filter(Boolean);
@@ -325,7 +328,11 @@ export function PublicDigitalReceiptView({
 
           {/* Payment Tender */}
           <div className="border-t border-dashed border-slate-200 dark:border-slate-800 pt-3 space-y-1.5 text-xs">
-            <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">Payment Tender</p>
+            <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+              {receipt.payments.length > 1
+                ? `Split Payment Tender (${receipt.payments.length})`
+                : 'Payment Tender'}
+            </p>
             {receipt.payments.map((p, idx) => (
               <div key={idx} className="flex justify-between text-slate-700 dark:text-slate-200">
                 <span>
@@ -335,6 +342,12 @@ export function PublicDigitalReceiptView({
                 <span className="font-mono tabular-nums">{formatPHP(p.amount)}</span>
               </div>
             ))}
+            {(receipt.payments.length > 1 || changeDue > 0) && (
+              <div className="flex justify-between font-medium text-slate-800 dark:text-slate-100 pt-1 border-t border-dotted border-slate-200 dark:border-slate-800">
+                <span>Total Tendered</span>
+                <span className="font-mono tabular-nums">{formatPHP(totalPaid)}</span>
+              </div>
+            )}
             {changeDue > 0 && (
               <div className="flex justify-between text-slate-600 dark:text-slate-300">
                 <span>Change Returned</span>

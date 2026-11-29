@@ -748,6 +748,7 @@ export function initSchema() {
     UPDATE app_settings SET value = 'Maximus Barbecue ERP' WHERE key = 'business_name' AND value = 'KalyeFleet Street Kitchen';
     INSERT OR IGNORE INTO role_permissions (role_id, permission_id) VALUES ('role_finance_manager', 'perm_hr_manage');
     INSERT OR IGNORE INTO app_settings (key, value) VALUES ('po_approval_threshold', '10000');
+    INSERT OR IGNORE INTO app_settings (key, value) VALUES ('workspace_connection_mode', 'PAIRED_ONLY');
     UPDATE locations SET daily_sales_target = 15000 WHERE id = 'loc_truck_1' AND daily_sales_target = 0;
     UPDATE locations SET daily_sales_target = 12000 WHERE id = 'loc_truck_2' AND daily_sales_target = 0;
     UPDATE locations SET daily_sales_target = 5000 WHERE id = 'loc_commissary' AND daily_sales_target = 0;
@@ -1280,6 +1281,7 @@ export function seedDatabase() {
     db.prepare('INSERT INTO app_settings (key, value) VALUES (?, ?)').run('currency', 'PHP');
     db.prepare('INSERT INTO app_settings (key, value) VALUES (?, ?)').run('business_name', 'Maximus Barbecue ERP');
     db.prepare('INSERT OR IGNORE INTO app_settings (key, value) VALUES (?, ?)').run('po_approval_threshold', '10000');
+    db.prepare('INSERT OR IGNORE INTO app_settings (key, value) VALUES (?, ?)').run('workspace_connection_mode', 'PAIRED_ONLY');
   });
 
   tx();

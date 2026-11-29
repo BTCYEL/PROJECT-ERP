@@ -497,6 +497,15 @@ export function DashboardModule({
             icon: Landmark,
           },
           {
+            id: 'cash-reconciliation',
+            label: 'Cash Drawer Reconciliation',
+            hint: 'Audit POS vs counted cash',
+            perm: PERMISSIONS.FINANCE_VIEW,
+            tab: 'finance',
+            action: 'cash-reconciliation',
+            icon: Calculator,
+          },
+          {
             id: 'daily-closing',
             label: 'Daily Shift Closing',
             hint: 'Cash & sales sign-off',

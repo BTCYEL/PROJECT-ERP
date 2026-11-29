@@ -450,22 +450,36 @@ export function LoginView({
             <div className="space-y-6 my-auto py-4">
               <div>
                 <p className="text-xs font-mono uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                  {isTerminalMode ? 'Shared Device · Terminal Mode' : 'Step 1 · Cloud Workspace'}
+                  {terminalStatus?.connectionMode === 'AUTO_CONNECT'
+                    ? 'Always-Connected Cloud Workspace'
+                    : isTerminalMode
+                      ? 'Shared Device · Terminal Mode'
+                      : 'Step 1 · Cloud Workspace'}
                 </p>
                 <h2 className="mt-1 font-display text-2xl font-semibold text-slate-900 dark:text-slate-50">
-                  {isTerminalMode ? 'Connect POS Terminal' : 'Connect Cloud Workspace'}
+                  {terminalStatus?.connectionMode === 'AUTO_CONNECT'
+                    ? 'Connecting Cloud Workspace'
+                    : isTerminalMode
+                      ? 'Connect POS Terminal'
+                      : 'Connect Cloud Workspace'}
                 </h2>
                 <p className="mt-1.5 text-sm text-slate-500 dark:text-slate-400">
-                  {isTerminalMode
-                    ? 'This device is in Terminal Mode. Pair the terminal once for silent background sign-in, or connect with your workspace Google account.'
-                    : 'Authenticate with your workspace Google account to unlock Cloud Firestore persistence and operator sign-in.'}
+                  {terminalStatus?.connectionMode === 'AUTO_CONNECT'
+                    ? 'Always-Connected mode is enabled by Super Admin. This browser connects automatically to the Cloud Workspace before Operator Sign In.'
+                    : isTerminalMode
+                      ? 'This device is in Terminal Mode. Pair the terminal once for silent background sign-in, or connect with your workspace Google account.'
+                      : 'Authenticate with your workspace Google account to unlock Cloud Firestore persistence and operator sign-in.'}
                 </p>
               </div>
 
               {isTerminalMode && terminalAuthState === 'authenticating' && (
                 <div className="p-3 rounded-lg bg-slate-900 dark:bg-slate-800 text-white text-xs font-medium flex items-center gap-2 border border-slate-800 dark:border-slate-700">
                   <Monitor className="w-4 h-4 shrink-0 animate-pulse" />
-                  <span>Silently authenticating POS Terminal with Firebase...</span>
+                  <span>
+                    {terminalStatus?.connectionMode === 'AUTO_CONNECT'
+                      ? 'Automatically connecting this device to Cloud Workspace...'
+                      : 'Silently authenticating POS Terminal with Firebase...'}
+                  </span>
                 </div>
               )}
 
@@ -481,7 +495,7 @@ export function LoginView({
                 </div>
               )}
 
-              {isTerminalMode && (!terminalStatus?.devicePaired || showTerminalSetup) ? (
+              {isTerminalMode && terminalStatus?.connectionMode !== 'AUTO_CONNECT' && (!terminalStatus?.devicePaired || showTerminalSetup) ? (
                 <form onSubmit={handleEnableAndPairTerminal} className="space-y-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/70 p-4">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-semibold text-slate-900 dark:text-slate-50 flex items-center gap-1.5">
@@ -633,14 +647,17 @@ export function LoginView({
                     <h2 className="font-display text-xl font-semibold text-slate-900 dark:text-slate-50">Operator Sign In</h2>
                     {isTerminalMode && (
                       <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 dark:bg-emerald-950/45 border border-emerald-200 dark:border-emerald-700/80 px-2 py-0.5 text-[11px] font-semibold text-emerald-800 dark:text-emerald-300">
-                        <Monitor className="w-3 h-3" /> Terminal Mode
+                        <Monitor className="w-3 h-3" />{' '}
+                        {terminalStatus?.connectionMode === 'AUTO_CONNECT' ? 'Always Connected' : 'Terminal Mode'}
                       </span>
                     )}
                   </div>
                   <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                    {isTerminalMode
-                      ? 'Terminal connected silently. Enter your personal Shift PIN or sign in with station credentials.'
-                      : 'Sign in with your assigned work credentials or Operator Shift PIN.'}
+                    {terminalStatus?.connectionMode === 'AUTO_CONNECT'
+                      ? 'Cloud Workspace connected automatically. Sign in with your Shift PIN or Work Email & Password.'
+                      : isTerminalMode
+                        ? 'Terminal connected silently. Enter your personal Shift PIN or sign in with station credentials.'
+                        : 'Sign in with your assigned work credentials or Operator Shift PIN.'}
                   </p>
                 </div>
                 {isTerminalMode ? (
@@ -669,7 +686,11 @@ export function LoginView({
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">Shared Terminal Controls</span>
                     <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                      {terminalStatus?.devicePaired ? 'Device Paired' : 'Google Persisted'}
+                      {terminalStatus?.connectionMode === 'AUTO_CONNECT'
+                        ? 'Always Connected Workspace'
+                        : terminalStatus?.devicePaired
+                          ? 'Device Paired'
+                          : 'Google Persisted'}
                     </span>
                   </div>
                   <div className="flex gap-2">
@@ -688,26 +709,32 @@ export function LoginView({
                       Save Pre-Fill
                     </button>
                   </div>
-                  {!isEnvForcedTerminalMode() && (
-                    <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
-                      {terminalStatus?.accessKeyConfigured && (
-                        <input
-                          type="password"
-                          placeholder="Pairing passcode to exit"
-                          value={terminalPasscode}
-                          onChange={(e) => setTerminalPasscode(e.target.value)}
-                          className="flex-1 min-w-[160px] rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs"
-                        />
-                      )}
-                      <button
-                        type="submit"
-                        disabled={terminalActionBusy}
-                        className="inline-flex items-center gap-1 rounded-lg border border-red-200 dark:border-red-800/80 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-semibold text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/70 whitespace-nowrap"
-                      >
-                        <LogOut className="w-3.5 h-3.5" />
-                        {terminalActionBusy ? 'Disconnecting...' : 'Exit Terminal Mode'}
-                      </button>
-                    </div>
+                  {terminalStatus?.connectionMode === 'AUTO_CONNECT' ? (
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 pt-1 border-t border-slate-200 dark:border-slate-800">
+                      Global Always-Connected mode is managed exclusively by Super Admin in Settings &rarr; Cloud Workspace.
+                    </p>
+                  ) : (
+                    !isEnvForcedTerminalMode() && (
+                      <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+                        {terminalStatus?.accessKeyConfigured && (
+                          <input
+                            type="password"
+                            placeholder="Pairing passcode to exit"
+                            value={terminalPasscode}
+                            onChange={(e) => setTerminalPasscode(e.target.value)}
+                            className="flex-1 min-w-[160px] rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs"
+                          />
+                        )}
+                        <button
+                          type="submit"
+                          disabled={terminalActionBusy}
+                          className="inline-flex items-center gap-1 rounded-lg border border-red-200 dark:border-red-800/80 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-semibold text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/70 whitespace-nowrap"
+                        >
+                          <LogOut className="w-3.5 h-3.5" />
+                          {terminalActionBusy ? 'Disconnecting...' : 'Exit Terminal Mode'}
+                        </button>
+                      </div>
+                    )
                   )}
                 </form>
               )}

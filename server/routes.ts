@@ -26,6 +26,10 @@ import { AuthUser, PERMISSIONS } from '../src/types/erp.ts';
 import { findScheduleCandidateConflicts, formatOverlapDuration, ShiftWindowLike } from '../src/lib/shiftConflicts.ts';
 import { evaluateIngredientThreshold } from '../src/lib/inventoryAlerts.ts';
 import { isRefundAuthorizerRole, requiresRefundSupervisorPin } from '../src/lib/refundAuth.ts';
+import {
+  normalizeWorkspaceConnectionMode,
+  WorkspaceConnectionMode,
+} from '../src/lib/workspaceConnection.ts';
 
 declare global {
   namespace Express {
@@ -84,18 +88,14 @@ async function authMiddleware(req: Request, res: Response, next: NextFunction) {
     // Verify Firebase ID token (JWT) if it has 3 parts and doesn't start with usr_
     if (token.split('.').length === 3 && !token.startsWith('usr_')) {
       try {
-        const fbUser = await verifyFirebaseBearerToken(token, false);
+        const fbUser = await verifyFirebaseBearerToken(token, true);
         if (fbUser && fbUser.email) {
           const erpUser = db
             .prepare('SELECT id FROM users WHERE lower(email) = lower(?) AND is_active = 1')
             .get(fbUser.email) as { id: string } | undefined;
           if (erpUser) {
             userId = erpUser.id;
-          } else if (
-            fbUser.email.toLowerCase() === 'norielescobio@gmail.com' ||
-            fbUser.email.toLowerCase().includes('admin') ||
-            fbUser.email.toLowerCase().includes('owner')
-          ) {
+          } else if (fbUser.email.toLowerCase() === 'norielescobio@gmail.com') {
             const adminUser = db
               .prepare(
                 "SELECT id FROM users WHERE role_id IN ('role_super_admin', 'role_business_owner') AND is_active = 1 ORDER BY CASE WHEN id = 'usr_google_owner' THEN 0 ELSE 1 END LIMIT 1",
@@ -105,26 +105,7 @@ async function authMiddleware(req: Request, res: Response, next: NextFunction) {
           }
         }
       } catch {
-        try {
-          const payload = JSON.parse(decodeBase64Url(token.split('.')[1]).toString('utf8'));
-          if (payload?.email) {
-            const erpUser = db
-              .prepare('SELECT id FROM users WHERE lower(email) = lower(?) AND is_active = 1')
-              .get(payload.email) as { id: string } | undefined;
-            if (erpUser) {
-              userId = erpUser.id;
-            } else if (payload.email.toLowerCase() === 'norielescobio@gmail.com') {
-              const adminUser = db
-                .prepare(
-                  "SELECT id FROM users WHERE role_id IN ('role_super_admin', 'role_business_owner') AND is_active = 1 ORDER BY CASE WHEN id = 'usr_google_owner' THEN 0 ELSE 1 END LIMIT 1",
-                )
-                .get() as { id: string } | undefined;
-              userId = adminUser?.id;
-            }
-          }
-        } catch {
-          // ignore
-        }
+        // Do not fall back to unverified JWT payload decoding
       }
     }
 
@@ -504,7 +485,30 @@ function verifyTerminalPasscode(passcode: string): boolean {
   return verifySecretString(derived, hashHex);
 }
 
-apiRouter.get('/terminal/status', (req, res) => {
+function getWorkspaceConnectionMode(): WorkspaceConnectionMode {
+  const row = db
+    .prepare("SELECT value FROM app_settings WHERE key = 'workspace_connection_mode'")
+    .get() as { value?: string } | undefined;
+  return normalizeWorkspaceConnectionMode(row?.value);
+}
+
+function getDefaultTerminalStationEmail(): string {
+  const row = db
+    .prepare("SELECT value FROM app_settings WHERE key = 'terminal_default_station_email'")
+    .get() as { value?: string } | undefined;
+  const saved = String(row?.value || '').trim().toLowerCase();
+  return saved || String(process.env.TERMINAL_STATION_EMAIL || '').trim().toLowerCase();
+}
+
+function getDefaultTerminalLocationId(): string {
+  const row = db
+    .prepare("SELECT value FROM app_settings WHERE key = 'terminal_default_location_id'")
+    .get() as { value?: string } | undefined;
+  const saved = String(row?.value || '').trim();
+  return saved || String(process.env.TERMINAL_STATION_LOCATION_ID || '').trim();
+}
+
+function buildTerminalStatusResponse(req: Request) {
   const credentialsConfigured = Boolean(
     String(process.env.TERMINAL_SERVICE_EMAIL || '').trim() &&
     String(process.env.TERMINAL_SERVICE_PASSWORD || '').trim(),
@@ -513,17 +517,119 @@ apiRouter.get('/terminal/status', (req, res) => {
   const hasClaimedKey = Boolean(getClaimedTerminalKeyHash());
   const accessKeyConfigured = hasEnvAccessKey || hasClaimedKey;
   const accessKeySource = hasEnvAccessKey ? 'ENV' : hasClaimedKey ? 'SETUP_KEY' : 'NONE';
+  const connectionMode = getWorkspaceConnectionMode();
   const parsedToken = parseTerminalDeviceToken(parseCookieHeader(req, TERMINAL_COOKIE_NAME));
   const devicePaired = parsedToken.valid;
-  res.json({
+  const allowStationDefaults = devicePaired || connectionMode === 'AUTO_CONNECT';
+  return {
+    connectionMode,
     credentialsConfigured,
     accessKeyConfigured,
     accessKeySource,
     devicePaired,
     pairedHardwareUuid: parsedToken.hardwareUuid || '',
-    stationEmail: devicePaired ? String(process.env.TERMINAL_STATION_EMAIL || '').trim().toLowerCase() : '',
-    stationLocationId: devicePaired ? String(process.env.TERMINAL_STATION_LOCATION_ID || '').trim() : '',
-  });
+    stationEmail: allowStationDefaults ? getDefaultTerminalStationEmail() : '',
+    stationLocationId: allowStationDefaults ? getDefaultTerminalLocationId() : '',
+  };
+}
+
+apiRouter.get('/terminal/status', (req, res) => {
+  res.json(buildTerminalStatusResponse(req));
+});
+
+apiRouter.put('/terminal/workspace-config', async (req, res) => {
+  if (!isTrustedTerminalRequest(req)) {
+    res.status(403).json({ error: 'Invalid request origin' });
+    return;
+  }
+  const rawAuth = String(req.headers.authorization || '');
+  const bearer = rawAuth.startsWith('Bearer ') ? rawAuth.slice(7).trim() : '';
+  if (!bearer) {
+    res.status(401).json({ error: 'Verified Firebase session required' });
+    return;
+  }
+  try {
+    const fbUser = await verifyFirebaseBearerToken(bearer, true);
+    const sqlUser = fbUser.email
+      ? (db
+          .prepare(
+            `SELECT u.id, r.code AS role_code
+             FROM users u
+             JOIN roles r ON r.id = u.role_id
+             WHERE lower(u.email) = lower(?) AND u.is_active = 1
+             LIMIT 1`,
+          )
+          .get(fbUser.email) as { id: string; role_code: string } | undefined)
+      : undefined;
+
+    if (sqlUser && sqlUser.role_code !== 'SUPER_ADMIN' && fbUser.email.toLowerCase() !== 'norielescobio@gmail.com') {
+      res.status(403).json({ error: 'Restricted: System User Super Admin role exclusive' });
+      return;
+    }
+
+    const rawMode = String(req.body?.connectionMode || '').trim().toUpperCase();
+    if (rawMode !== 'PAIRED_ONLY' && rawMode !== 'AUTO_CONNECT') {
+      res.status(400).json({ error: 'connectionMode must be PAIRED_ONLY or AUTO_CONNECT' });
+      return;
+    }
+    const nextMode: WorkspaceConnectionMode = rawMode;
+
+    const cleanStationEmail = String(req.body?.defaultStationEmail ?? '')
+      .trim()
+      .toLowerCase()
+      .slice(0, 200);
+    if (cleanStationEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanStationEmail)) {
+      res.status(400).json({ error: 'Invalid default station email format' });
+      return;
+    }
+
+    const cleanLocationId = String(req.body?.defaultLocationId ?? '')
+      .trim()
+      .slice(0, 128);
+    if (cleanLocationId && !/^[a-zA-Z0-9_-]{1,128}$/.test(cleanLocationId)) {
+      res.status(400).json({ error: 'Invalid default location ID' });
+      return;
+    }
+
+    const newAccessKey = String(req.body?.newAccessKey ?? '').trim();
+    if (newAccessKey) {
+      if (String(process.env.TERMINAL_ACCESS_KEY || '').trim()) {
+        res.status(409).json({
+          error: 'TERMINAL_ACCESS_KEY is locked by server environment secrets and cannot be overwritten from UI',
+        });
+        return;
+      }
+      if (newAccessKey.length < 6 || newAccessKey.length > 128) {
+        res.status(400).json({ error: 'Terminal access key must be 6 to 128 characters' });
+        return;
+      }
+    }
+
+    const tx = db.transaction(() => {
+      db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('workspace_connection_mode', ?)").run(nextMode);
+      db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('terminal_default_station_email', ?)").run(
+        cleanStationEmail,
+      );
+      db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('terminal_default_location_id', ?)").run(
+        cleanLocationId,
+      );
+      if (newAccessKey) {
+        const salt = randomBytes(16).toString('hex');
+        const hashHex = scryptSync(newAccessKey, salt, 64).toString('hex');
+        db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('terminal_pairing_key_hash', ?)").run(
+          `${salt}:${hashHex}`,
+        );
+      }
+    });
+    tx();
+
+    res.json({
+      ok: true,
+      ...buildTerminalStatusResponse(req),
+    });
+  } catch (err: any) {
+    res.status(401).json({ error: err?.message || 'Unauthorized workspace configuration request' });
+  }
 });
 
 apiRouter.post('/terminal/claim-key', (req, res) => {
@@ -627,24 +733,27 @@ apiRouter.post('/terminal/silent-auth', (req, res) => {
     res.status(403).json({ error: 'Invalid request origin' });
     return;
   }
+  const connectionMode = getWorkspaceConnectionMode();
   const parsedToken = parseTerminalDeviceToken(parseCookieHeader(req, TERMINAL_COOKIE_NAME));
-  if (!parsedToken.valid) {
+  const autoConnectAllowed = connectionMode === 'AUTO_CONNECT';
+  if (!parsedToken.valid && !autoConnectAllowed) {
     res.status(401).json({ error: 'Device is not paired for silent terminal sign-in' });
     return;
   }
   const reqHardwareUuid = sanitizeHardwareUuid(req.body?.hardwareUuid);
-  if (parsedToken.hardwareUuid && reqHardwareUuid && parsedToken.hardwareUuid !== reqHardwareUuid) {
+  if (parsedToken.valid && parsedToken.hardwareUuid && reqHardwareUuid && parsedToken.hardwareUuid !== reqHardwareUuid) {
     res.status(401).json({ error: 'Terminal hardware UUID mismatch. Please re-pair this POS register.' });
     return;
   }
   const email = String(process.env.TERMINAL_SERVICE_EMAIL || '').trim();
   const password = String(process.env.TERMINAL_SERVICE_PASSWORD || '').trim();
-  const stationEmail = String(process.env.TERMINAL_STATION_EMAIL || '').trim().toLowerCase();
-  const stationLocationId = String(process.env.TERMINAL_STATION_LOCATION_ID || '').trim();
+  const stationEmail = getDefaultTerminalStationEmail();
+  const stationLocationId = getDefaultTerminalLocationId();
 
   if (!email || !password) {
     res.json({
       configured: false,
+      connectionMode,
       reason: 'TERMINAL_CREDENTIALS_NOT_CONFIGURED',
       stationEmail,
       stationLocationId,
@@ -653,8 +762,13 @@ apiRouter.post('/terminal/silent-auth', (req, res) => {
     return;
   }
 
+  if (!parsedToken.valid && autoConnectAllowed) {
+    setTerminalDeviceCookie(res, signTerminalDeviceToken(reqHardwareUuid || undefined));
+  }
+
   res.json({
     configured: true,
+    connectionMode,
     email,
     password,
     stationEmail,
@@ -1373,8 +1487,22 @@ function buildEscPosReceiptBuffer(paperWidthMm: 58 | 80, receipt: any): Buffer {
   const payments = Array.isArray(receipt.payments) ? receipt.payments : [];
   if (payments.length > 0) {
     line(hr);
+    if (payments.length > 1) {
+      line(`SPLIT PAYMENTS (${payments.length}):`);
+    }
+    let totalPaid = 0;
     for (const p of payments) {
-      line(formatEscPosTwoCol(`Paid (${String(p.method || 'CASH')}):`, fmtMoney(p.amount), cols));
+      const amt = Number(p.amount || 0);
+      totalPaid += amt;
+      const refTag = p.reference ? ` #${sanitizeEscPosText(String(p.reference), 12)}` : '';
+      line(formatEscPosTwoCol(`Paid (${String(p.method || 'CASH')}${refTag}):`, fmtMoney(amt), cols));
+    }
+    const changeAmt = Math.max(0, Math.round((totalPaid - Number(receipt.totalAmount || 0)) * 100) / 100);
+    if (payments.length > 1 || changeAmt > 0) {
+      line(formatEscPosTwoCol('TOTAL TENDERED:', fmtMoney(totalPaid), cols));
+    }
+    if (changeAmt > 0) {
+      line(formatEscPosTwoCol('CHANGE:', fmtMoney(changeAmt), cols));
     }
   }
   line(hr);
@@ -3392,11 +3520,237 @@ apiRouter.get('/finance/weekly-food-cost', requirePerm(PERMISSIONS.FINANCE_VIEW)
     const locationId = typeof req.query.locationId === 'string' ? req.query.locationId.trim() : undefined;
     const rawWeeks = Number(req.query.weeks || 8);
     const weeks = Number.isFinite(rawWeeks) ? Math.min(26, Math.max(2, Math.round(rawWeeks))) : 8;
-    res.json(getWeeklyFoodCostTrends({ locationId, weeks }));
+    const trends = getWeeklyFoodCostTrends({ locationId, weeks });
+    res.json(trends);
   } catch (err: any) {
-    res.status(400).json({ error: err.message || 'Unable to compute weekly food cost trends' });
+    res.status(400).json({ error: err.message });
   }
 });
+
+apiRouter.get('/finance/cash-reconciliation', requirePerm(PERMISSIONS.FINANCE_VIEW), (req, res) => {
+  try {
+    const rawLoc = typeof req.query.locationId === 'string' ? req.query.locationId.trim() : '';
+    const locId = rawLoc && rawLoc !== 'ALL' ? rawLoc : '';
+    const from = typeof req.query.from === 'string' ? req.query.from.trim() : '';
+    const to = typeof req.query.to === 'string' ? req.query.to.trim() : '';
+    const detailLocId = typeof req.query.detailLocationId === 'string' ? req.query.detailLocationId.trim() : '';
+    const detailDate = typeof req.query.date === 'string' ? req.query.date.trim() : '';
+
+    const locations = db.prepare("SELECT * FROM locations WHERE type = 'FOOD_TRUCK' ORDER BY name ASC").all() as any[];
+    const relevantLocs = locId ? locations.filter((l) => l.id === locId) : locations;
+
+    const todayDate = new Date().toISOString().slice(0, 10);
+
+    // Collect dates of activity
+    const datesSet = new Set<string>();
+    datesSet.add(todayDate);
+
+    const closings = db.prepare(`
+      SELECT dc.*, l.name AS location_name, e.full_name AS closed_by_name
+      FROM daily_closings dc
+      JOIN locations l ON l.id = dc.location_id
+      LEFT JOIN employees e ON e.id = dc.closed_by
+      WHERE 1=1 ${locId ? 'AND dc.location_id = ?' : ''}
+      ORDER BY dc.business_date DESC
+    `).all(...(locId ? [locId] : [])) as any[];
+
+    closings.forEach((c) => datesSet.add(c.business_date));
+
+    const salesDates = db.prepare(`
+      SELECT DISTINCT substr(sold_at, 1, 10) AS dt
+      FROM sales
+      WHERE 1=1 ${locId ? 'AND location_id = ?' : ''}
+    `).all(...(locId ? [locId] : [])) as any[];
+    salesDates.forEach((s) => s.dt && datesSet.add(s.dt));
+
+    let allDates = Array.from(datesSet).sort((a, b) => b.localeCompare(a));
+    if (from) allDates = allDates.filter((d) => d >= from);
+    if (to) allDates = allDates.filter((d) => d <= to);
+
+    const denominations = [
+      { label: '₱1,000 Bill', value: 1000, type: 'BILL' as const },
+      { label: '₱500 Bill', value: 500, type: 'BILL' as const },
+      { label: '₱200 Bill', value: 200, type: 'BILL' as const },
+      { label: '₱100 Bill', value: 100, type: 'BILL' as const },
+      { label: '₱50 Bill', value: 50, type: 'BILL' as const },
+      { label: '₱20 Bill', value: 20, type: 'BILL' as const },
+      { label: '₱20 Coin', value: 20, type: 'COIN' as const },
+      { label: '₱10 Coin', value: 10, type: 'COIN' as const },
+      { label: '₱5 Coin', value: 5, type: 'COIN' as const },
+      { label: '₱1 Coin', value: 1, type: 'COIN' as const },
+      { label: '₱0.25 Coin', value: 0.25, type: 'COIN' as const },
+    ];
+
+    const records: any[] = [];
+
+    for (const bDate of allDates) {
+      for (const loc of relevantLocs) {
+        const closing = closings.find((c) => c.location_id === loc.id && c.business_date === bDate);
+
+        const salesAgg = db.prepare(`
+          SELECT 
+            COALESCE(SUM(total_amount), 0) AS total_sales,
+            COUNT(*) AS sales_count
+          FROM sales
+          WHERE location_id = ? AND status = 'COMPLETED' AND substr(sold_at, 1, 10) = ?
+        `).get(loc.id, bDate) as any;
+
+        const paymentsBreakdown = db.prepare(`
+          SELECT 
+            p.method,
+            COALESCE(SUM(p.amount), 0) AS amount,
+            COUNT(*) AS count
+          FROM payments p
+          JOIN sales s ON s.id = p.sale_id
+          WHERE s.location_id = ? AND s.status = 'COMPLETED' AND substr(s.sold_at, 1, 10) = ?
+          GROUP BY p.method
+        `).all(loc.id, bDate) as any[];
+
+        const cashSales = paymentsBreakdown.find((p) => p.method === 'CASH')?.amount || 0;
+        const nonCashSales = round2((salesAgg?.total_sales || 0) - cashSales);
+
+        const refundsAgg = db.prepare(`
+          SELECT COALESCE(SUM(p.amount), 0) AS cash_refunds
+          FROM payments p
+          JOIN sales s ON s.id = p.sale_id
+          WHERE s.location_id = ? AND s.status = 'REFUNDED' AND p.method = 'CASH' AND substr(s.sold_at, 1, 10) = ?
+        `).get(loc.id, bDate) as any;
+        const cashRefunds = round2(refundsAgg?.cash_refunds || 0);
+
+        const pettyAgg = db.prepare(`
+          SELECT COALESCE(SUM(amount), 0) AS petty_paid
+          FROM expenses
+          WHERE location_id = ? AND paid_from_petty_cash = 1 AND substr(expense_date, 1, 10) = ?
+        `).get(loc.id, bDate) as any;
+        const pettyCashPaidOut = round2(pettyAgg?.petty_paid || 0);
+
+        const openingFloat = closing ? Number(closing.opening_float || 0) : 3000;
+        const expectedCash = closing
+          ? Number(closing.expected_cash)
+          : round2(openingFloat + cashSales - cashRefunds - pettyCashPaidOut);
+
+        const isClosed = Boolean(closing);
+        const actualCash = isClosed ? Number(closing.actual_cash) : null;
+        const variance = isClosed ? round2(actualCash! - expectedCash) : null;
+
+        let varianceStatus: 'BALANCED' | 'SHORTAGE' | 'OVERAGE' | 'OPEN' = 'OPEN';
+        if (isClosed) {
+          if (Math.abs(variance!) < 0.01) varianceStatus = 'BALANCED';
+          else if (variance! < -0.01) varianceStatus = 'SHORTAGE';
+          else varianceStatus = 'OVERAGE';
+        }
+
+        const discrepancyPercent =
+          expectedCash > 0 && variance !== null
+            ? round2((Math.abs(variance) / expectedCash) * 100)
+            : 0;
+
+        // Load transactions detail if requested for this record
+        let transactionsDetail: any[] | undefined = undefined;
+        if (detailLocId === loc.id && detailDate === bDate) {
+          const txs = db.prepare(`
+            SELECT s.id, s.receipt_number AS receiptNumber, s.sold_at AS soldAt, s.total_amount AS totalAmount, e.full_name AS cashierName
+            FROM sales s
+            LEFT JOIN employees e ON e.id = s.cashier_id
+            WHERE s.location_id = ? AND substr(s.sold_at, 1, 10) = ?
+            ORDER BY s.sold_at DESC
+          `).all(loc.id, bDate) as any[];
+
+          transactionsDetail = txs.map((tx) => {
+            const txPayments = db.prepare('SELECT method, amount, reference_no AS referenceNo FROM payments WHERE sale_id = ?').all(tx.id) as any[];
+            const itemCountRow = db.prepare('SELECT COALESCE(SUM(quantity), 0) AS totalItems FROM sale_items WHERE sale_id = ?').get(tx.id) as any;
+            return {
+              id: tx.id,
+              receiptNumber: tx.receiptNumber,
+              soldAt: tx.soldAt,
+              cashierName: tx.cashierName || 'Cashier',
+              totalAmount: Number(tx.totalAmount),
+              payments: txPayments.map((p) => ({ method: p.method, amount: Number(p.amount), referenceNo: p.referenceNo })),
+              itemCount: Number(itemCountRow?.totalItems || 1),
+            };
+          });
+        }
+
+        // Only include non-empty days or today
+        if (isClosed || (salesAgg?.total_sales || 0) > 0 || pettyCashPaidOut > 0 || bDate === todayDate) {
+          records.push({
+            id: closing ? closing.id : `open_${loc.id}_${bDate}`,
+            locationId: loc.id,
+            locationName: loc.name,
+            businessDate: bDate,
+            isClosed,
+            openingFloat,
+            totalSales: round2(salesAgg?.total_sales || 0),
+            cashSales: round2(cashSales),
+            nonCashSales,
+            cashRefunds,
+            pettyCashPaidOut,
+            expectedCash,
+            actualCash,
+            variance,
+            varianceStatus,
+            discrepancyPercent,
+            salesCount: Number(salesAgg?.sales_count || 0),
+            closedBy: closing?.closed_by || null,
+            closedByName: closing?.closed_by_name || null,
+            closedAt: closing?.closed_at || null,
+            notes: closing?.notes || null,
+            transactionsSummary: paymentsBreakdown.map((p) => ({
+              method: p.method,
+              amount: round2(Number(p.amount)),
+              count: Number(p.count),
+            })),
+            transactionsDetail,
+          });
+        }
+      }
+    }
+
+    const closedRecords = records.filter((r) => r.isClosed);
+    const shortageRecords = closedRecords.filter((r) => r.varianceStatus === 'SHORTAGE');
+    const overageRecords = closedRecords.filter((r) => r.varianceStatus === 'OVERAGE');
+    const balancedRecords = closedRecords.filter((r) => r.varianceStatus === 'BALANCED');
+
+    const totalSales = round2(records.reduce((s, r) => s + r.totalSales, 0));
+    const totalCashSales = round2(records.reduce((s, r) => s + r.cashSales, 0));
+    const totalNonCashSales = round2(records.reduce((s, r) => s + r.nonCashSales, 0));
+    const totalExpectedCash = round2(closedRecords.reduce((s, r) => s + r.expectedCash, 0));
+    const totalActualCash = round2(closedRecords.reduce((s, r) => s + (r.actualCash || 0), 0));
+    const netVariance = round2(totalActualCash - totalExpectedCash);
+    const totalShortage = round2(shortageRecords.reduce((s, r) => s + Math.abs(r.variance || 0), 0));
+    const totalOverage = round2(overageRecords.reduce((s, r) => s + (r.variance || 0), 0));
+
+    const kpis = {
+      totalSales,
+      totalCashSales,
+      totalNonCashSales,
+      totalExpectedCash,
+      totalActualCash,
+      netVariance,
+      totalShortage,
+      totalOverage,
+      shortageCount: shortageRecords.length,
+      overageCount: overageRecords.length,
+      balancedCount: balancedRecords.length,
+      openCount: records.filter((r) => !r.isClosed).length,
+      totalDays: records.length,
+      closedDays: closedRecords.length,
+      accuracyRate: closedRecords.length > 0 ? round2((balancedRecords.length / closedRecords.length) * 100) : 100,
+    };
+
+    const todayDrawer = records.find((r) => r.businessDate === todayDate && (!locId || r.locationId === locId)) || records[0] || null;
+
+    res.json({
+      records,
+      kpis,
+      todayDrawer,
+      denominations,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 
 apiRouter.post('/finance/expenses', requirePerm(PERMISSIONS.FINANCE_VIEW), (req, res) => {
   try {

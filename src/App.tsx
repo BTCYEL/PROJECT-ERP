@@ -198,10 +198,10 @@ function AppShell() {
   });
 
   const refreshTerminalEnvironment = useCallback(async (forceRetrySilentAuth = false): Promise<boolean> => {
-    const isTerm = isTerminalModeDevice();
-    setTerminalMode(isTerm);
     const status = await fetchTerminalStatus();
     setTerminalStatus(status);
+    const isTerm = isTerminalModeDevice();
+    setTerminalMode(isTerm);
 
     if (!isTerm) {
       setTerminalAuthState('idle');
@@ -305,9 +305,10 @@ function AppShell() {
         return;
       }
 
+      const status = await fetchTerminalStatus();
+      setTerminalStatus(status);
       const currentTermMode = isTerminalModeDevice();
       setTerminalMode(currentTermMode);
-      void fetchTerminalStatus().then(setTerminalStatus);
 
       try {
         await syncFirebaseUserAndSeed(fbUser);
@@ -1098,10 +1099,16 @@ function AppShell() {
                 activeLocationId={activeLocationId}
                 quickAction={pendingQuickAction?.tab === 'finance' ? pendingQuickAction : null}
                 onQuickActionHandled={() => setPendingQuickAction(null)}
+                currentUser={user}
               />
             )}
             {currentTab === 'costing' && (
-              <FinanceAndCostingModule mode="costing" locations={locations} activeLocationId={activeLocationId} />
+              <FinanceAndCostingModule
+                mode="costing"
+                locations={locations}
+                activeLocationId={activeLocationId}
+                currentUser={user}
+              />
             )}
             {currentTab === 'fleet' && (
               <OperationsHrCrmModule

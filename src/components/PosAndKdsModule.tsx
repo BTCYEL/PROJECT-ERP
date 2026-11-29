@@ -21,6 +21,7 @@ import {
   Percent,
   Lock,
   ShieldAlert,
+  Split,
 } from 'lucide-react';
 import QRCode from 'qrcode';
 import { apiFetch, downloadCsv, formatPHP } from '../lib/api.ts';
@@ -49,8 +50,16 @@ import {
   isDiscountEligibleCategory,
   round2,
 } from '../lib/posDiscount.ts';
+import {
+  buildEqualSplitAmounts,
+  computeSplitPaymentSummary,
+  formatSplitMethodName,
+  PAYMENT_METHOD_OPTIONS,
+  SplitPaymentDraftRow,
+} from '../lib/splitPayment.ts';
 import { isRefundAuthorizerRole, requiresRefundSupervisorPin } from '../lib/refundAuth.ts';
 import { ReceiptPrintPreviewModal } from './ReceiptPrintPreviewModal.tsx';
+import { SplitPaymentModal } from './SplitPaymentModal.tsx';
 
 interface Props {
   mode: 'pos' | 'kds';
@@ -173,9 +182,10 @@ export function PosAndKdsModule({
   const [orderNotes, setOrderNotes] = useState('');
 
   // Split payment lines
-  const [paymentRows, setPaymentRows] = useState<Array<{ method: string; amount: string; referenceNo: string }>>([
+  const [paymentRows, setPaymentRows] = useState<SplitPaymentDraftRow[]>([
     { method: 'CASH', amount: '', referenceNo: '' },
   ]);
+  const [showSplitModal, setShowSplitModal] = useState(false);
 
   // Customize product modal
   const [customizingProduct, setCustomizingProduct] = useState<any>(null);
@@ -683,7 +693,16 @@ export function PosAndKdsModule({
 
   const discountAmount = cartComputation.totalDiscount;
   const cartTotal = cartComputation.totalDue;
-  const totalTendered = paymentRows.reduce((s, p) => s + (Number(p.amount) || 0), 0);
+  const paymentSummary = useMemo(
+    () => computeSplitPaymentSummary(paymentRows, cartTotal, true),
+    [paymentRows, cartTotal],
+  );
+
+  const formatSalePaymentsBadge = (paymentsList: any[]) => {
+    if (!Array.isArray(paymentsList) || paymentsList.length === 0) return 'Cash';
+    if (paymentsList.length === 1) return formatSplitMethodName(paymentsList[0].method);
+    return paymentsList.map((p) => formatSplitMethodName(p.method)).join(' + ');
+  };
 
   const syncOfflineOrders = async () => {
     if (simulateOffline || !navigator.onLine || offlineQueue.length === 0) return;
@@ -704,7 +723,7 @@ export function PosAndKdsModule({
     }
   };
 
-  const handleCheckout = async () => {
+  const handleCheckout = async (overrideRows?: SplitPaymentDraftRow[]) => {
     if (!cart.length || !posLocationId) return;
     if (cartComputation.missingIdLines.length > 0) {
       const firstMissing = cartComputation.missingIdLines[0];
@@ -715,14 +734,30 @@ export function PosAndKdsModule({
       return;
     }
 
+    const rowsToUse = overrideRows ?? paymentRows;
+    const checkoutSummary = computeSplitPaymentSummary(rowsToUse, cartTotal, true);
+    if (checkoutSummary.nonCashExceedsTotal) {
+      setFeedback({
+        type: 'err',
+        msg: `Non-cash tenders (${formatPHP(checkoutSummary.nonCashTendered)}) cannot exceed the order total (${formatPHP(cartTotal)}).`,
+      });
+      return;
+    }
+    if (!checkoutSummary.isSettled) {
+      setFeedback({
+        type: 'err',
+        msg: `Remaining balance of ${formatPHP(checkoutSummary.remainingBalance)} must be allocated before charging.`,
+      });
+      return;
+    }
+
     setSubmitting(true);
     setFeedback(null);
 
-    const effectivePayments = paymentRows.map((p, idx) => ({
-      method: p.method,
-      amount: p.amount ? Number(p.amount) : idx === 0 && paymentRows.length === 1 ? cartTotal : 0,
-      referenceNo: p.referenceNo || undefined,
-    }));
+    const effectivePayments =
+      checkoutSummary.activeRows.length > 0
+        ? checkoutSummary.activeRows
+        : [{ method: rowsToUse[0]?.method || 'CASH', amount: 0 }];
 
     const discountNoteSummary =
       cartComputation.breakdowns.length > 0
@@ -813,6 +848,7 @@ export function PosAndKdsModule({
       setOrderNotes('');
       setVoidHistory([]);
       setPaymentRows([{ method: 'CASH', amount: '', referenceNo: '' }]);
+      setShowSplitModal(false);
     } catch (err: any) {
       setFeedback({ type: 'err', msg: err.message });
     } finally {
@@ -1203,6 +1239,7 @@ export function PosAndKdsModule({
                   <th className="p-3 font-medium">Date / Time</th>
                   <th className="p-3 font-medium">Truck</th>
                   <th className="p-3 font-medium">Channel · Status</th>
+                  <th className="p-3 font-medium">Payment</th>
                   <th className="p-3 font-medium text-right">Total</th>
                   <th className="p-3 font-medium text-right">Actions</th>
                 </tr>
@@ -1217,6 +1254,14 @@ export function PosAndKdsModule({
                       <span className={s.status === 'REFUNDED' ? 'text-red-700 dark:text-red-300 font-semibold' : 'text-emerald-700 dark:text-emerald-300 font-medium'}>
                         {s.channel} · {s.status}
                       </span>
+                    </td>
+                    <td className="p-3 text-slate-700 dark:text-slate-200">
+                      <span>{formatSalePaymentsBadge(s.payments)}</span>
+                      {(s.payments || []).length > 1 && (
+                        <span className="ml-1 text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                          ({s.payments.length} splits)
+                        </span>
+                      )}
                     </td>
                     <td className="p-3 text-right font-mono tabular-nums font-semibold">{formatPHP(s.total_amount)}</td>
                     <td className="p-3 text-right space-x-2">
@@ -1557,7 +1602,12 @@ export function PosAndKdsModule({
                 'Discount (PHP)': s.discount_amount || 0,
                 'Tax (PHP)': s.tax_amount || 0,
                 'Total Amount (PHP)': s.total_amount,
-                'Payment Method': s.payments?.[0]?.method || 'CASH',
+                'Payment Method':
+                  Array.isArray(s.payments) && s.payments.length > 0
+                    ? s.payments
+                        .map((p: any) => `${formatSplitMethodName(p.method)}: ${Number(p.amount || 0).toFixed(2)}`)
+                        .join(' + ')
+                    : 'Cash',
                 'Notes': s.notes || '',
               }));
               downloadCsv(`pos_transactions_${locName}_${ts}.csv`, csvRows);
@@ -1607,6 +1657,7 @@ export function PosAndKdsModule({
                 <th className="p-3 font-medium">Date / Time</th>
                 <th className="p-3 font-medium">Truck</th>
                 <th className="p-3 font-medium">Channel · Status</th>
+                <th className="p-3 font-medium">Payment</th>
                 <th className="p-3 font-medium text-right">Total</th>
                 <th className="p-3 font-medium text-right">COGS</th>
                 <th className="p-3 font-medium text-right">Actions</th>
@@ -1622,6 +1673,14 @@ export function PosAndKdsModule({
                     <span className={s.status === 'REFUNDED' ? 'text-red-700 dark:text-red-300 font-semibold' : 'text-emerald-700 dark:text-emerald-300 font-medium'}>
                       {s.channel} · {s.status}
                     </span>
+                  </td>
+                  <td className="p-3 text-slate-700 dark:text-slate-200">
+                    <span>{formatSalePaymentsBadge(s.payments)}</span>
+                    {(s.payments || []).length > 1 && (
+                      <span className="ml-1 text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                        ({s.payments.length})
+                      </span>
+                    )}
                   </td>
                   <td className="p-3 text-right font-mono tabular-nums font-semibold">{formatPHP(s.total_amount)}</td>
                   <td className="p-3 text-right font-mono tabular-nums text-slate-500 dark:text-slate-400">{formatPHP(s.total_cogs)}</td>
@@ -2062,15 +2121,47 @@ export function PosAndKdsModule({
 
             {/* Split Payments */}
             <div className="space-y-2 border-t border-slate-100 dark:border-slate-800/80 pt-3">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-medium text-slate-700 dark:text-slate-200">Payment Tender (Split Supported)</span>
-                <button
-                  type="button"
-                  onClick={() => setPaymentRows((r) => [...r, { method: 'E_WALLET', amount: '', referenceNo: '' }])}
-                  className="text-xs font-medium text-slate-700 dark:text-slate-200 hover:underline"
-                >
-                  + Add Split
-                </button>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-200">
+                  Payment Tender {paymentSummary.isSplit ? `(${paymentSummary.activeRows.length} Splits)` : ''}
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={!cart.length || submitting}
+                    onClick={() => setShowSplitModal(true)}
+                    className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-40"
+                  >
+                    <Split className="w-3 h-3" /> Split Payment
+                  </button>
+                  {paymentRows.length < 10 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPaymentRows((prev) => {
+                          const used = new Set(prev.map((r) => String(r.method || '').toUpperCase()));
+                          const nextMethod =
+                            PAYMENT_METHOD_OPTIONS.find((opt) => !used.has(opt.code))?.code || 'CARD';
+                          if (prev.length === 1 && !String(prev[0].amount || '').trim() && cartTotal > 0) {
+                            const [halfA, halfB] = buildEqualSplitAmounts(cartTotal, 2);
+                            return [
+                              { ...prev[0], amount: halfA.toFixed(2) },
+                              { method: nextMethod, amount: halfB.toFixed(2), referenceNo: '' },
+                            ];
+                          }
+                          const prefill =
+                            paymentSummary.remainingBalance > 0
+                              ? paymentSummary.remainingBalance.toFixed(2)
+                              : '';
+                          return [...prev, { method: nextMethod, amount: prefill, referenceNo: '' }];
+                        });
+                      }}
+                      className="text-xs font-medium text-slate-700 dark:text-slate-200 hover:underline"
+                    >
+                      + Add Split
+                    </button>
+                  )}
+                </div>
               </div>
               <div className="grid grid-cols-12 gap-1.5 text-[11px] font-medium text-slate-500 dark:text-slate-400">
                 <span className="col-span-5">Method</span>
@@ -2086,23 +2177,44 @@ export function PosAndKdsModule({
                     onChange={(e) =>
                       setPaymentRows((prev) => prev.map((r, i) => (i === idx ? { ...r, method: e.target.value } : r)))
                     }
-                    className="col-span-5 rounded border border-slate-200 dark:border-slate-800 px-2 py-1.5 text-xs"
+                    className="col-span-5 rounded border border-slate-200 dark:border-slate-800 px-2 py-1.5 text-xs bg-white dark:bg-slate-950"
                   >
-                    <option value="CASH">Cash</option>
-                    <option value="E_WALLET">E-Wallet (GCash/Maya)</option>
-                    <option value="CARD">Credit/Debit Card</option>
-                    <option value="BANK_TRANSFER">Bank Transfer</option>
+                    {PAYMENT_METHOD_OPTIONS.map((opt) => (
+                      <option key={opt.code} value={opt.code}>
+                        {opt.label}
+                      </option>
+                    ))}
                   </select>
-                  <input
-                    type="number"
-                    aria-label="Payment Amount"
-                    placeholder={idx === 0 && paymentRows.length === 1 ? String(cartTotal) : 'Amount'}
-                    value={row.amount}
-                    onChange={(e) =>
-                      setPaymentRows((prev) => prev.map((r, i) => (i === idx ? { ...r, amount: e.target.value } : r)))
-                    }
-                    className="col-span-4 rounded border border-slate-200 dark:border-slate-800 px-2 py-1.5 text-xs font-mono text-right"
-                  />
+                  <div className="col-span-4 flex items-center gap-1">
+                    <input
+                      type="number"
+                      min={0}
+                      step="0.01"
+                      aria-label="Payment Amount"
+                      placeholder={idx === 0 && paymentRows.length === 1 ? cartTotal.toFixed(2) : '0.00'}
+                      value={row.amount}
+                      onChange={(e) =>
+                        setPaymentRows((prev) => prev.map((r, i) => (i === idx ? { ...r, amount: e.target.value } : r)))
+                      }
+                      className="w-full min-w-0 rounded border border-slate-200 dark:border-slate-800 px-2 py-1.5 text-xs font-mono text-right bg-white dark:bg-slate-950"
+                    />
+                    {paymentRows.length > 1 && paymentSummary.remainingBalance > 0 && (
+                      <button
+                        type="button"
+                        title={`Fill remaining ${formatPHP(paymentSummary.remainingBalance)}`}
+                        onClick={() => {
+                          const cur = Math.max(0, round2(Number(row.amount || 0)));
+                          const nextAmt = round2(cur + paymentSummary.remainingBalance);
+                          setPaymentRows((prev) =>
+                            prev.map((r, i) => (i === idx ? { ...r, amount: nextAmt.toFixed(2) } : r)),
+                          );
+                        }}
+                        className="shrink-0 rounded border border-emerald-200 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 px-1.5 py-1 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300"
+                      >
+                        Fill
+                      </button>
+                    )}
+                  </div>
                   <input
                     type="text"
                     aria-label="Reference Number"
@@ -2111,10 +2223,11 @@ export function PosAndKdsModule({
                     onChange={(e) =>
                       setPaymentRows((prev) => prev.map((r, i) => (i === idx ? { ...r, referenceNo: e.target.value } : r)))
                     }
-                    className="col-span-2 rounded border border-slate-200 dark:border-slate-800 px-1.5 py-1.5 text-xs"
+                    className="col-span-2 rounded border border-slate-200 dark:border-slate-800 px-1.5 py-1.5 text-xs bg-white dark:bg-slate-950"
                   />
                   {paymentRows.length > 1 && (
                     <button
+                      type="button"
                       onClick={() => setPaymentRows((prev) => prev.filter((_, i) => i !== idx))}
                       className="col-span-1 text-slate-500 dark:text-slate-400 hover:text-red-600 dark:hover:text-red-300 flex justify-center"
                     >
@@ -2123,23 +2236,66 @@ export function PosAndKdsModule({
                   )}
                 </div>
               ))}
-              {totalTendered > cartTotal && (
-                <p className="text-xs font-mono text-emerald-700 dark:text-emerald-300 text-right">
-                  Change Due: {formatPHP(totalTendered - cartTotal)}
+
+              {cart.length > 0 && paymentSummary.nonCashExceedsTotal && (
+                <p className="text-[11px] font-medium text-red-700 dark:text-red-300">
+                  Non-cash tenders ({formatPHP(paymentSummary.nonCashTendered)}) exceed order total ({formatPHP(cartTotal)}).
                 </p>
+              )}
+
+              {cart.length > 0 && !paymentSummary.nonCashExceedsTotal && paymentSummary.remainingBalance > 0 && (
+                <div className="flex items-center justify-between gap-2 text-[11px] text-amber-800 dark:text-amber-300 bg-amber-50/70 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-800/80 rounded-lg px-2.5 py-1.5">
+                  <span>
+                    Remaining: <strong className="font-mono">{formatPHP(paymentSummary.remainingBalance)}</strong>
+                  </span>
+                  {paymentRows.length === 1 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const nextMethod = paymentRows[0]?.method === 'CASH' ? 'CARD' : 'CASH';
+                        setPaymentRows((prev) => [
+                          ...prev,
+                          { method: nextMethod, amount: paymentSummary.remainingBalance.toFixed(2), referenceNo: '' },
+                        ]);
+                      }}
+                      className="font-semibold underline hover:no-underline"
+                    >
+                      Split Remaining via {paymentRows[0]?.method === 'CASH' ? 'Card' : 'Cash'}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {cart.length > 0 && paymentSummary.isSettled && (paymentSummary.changeDue > 0 || paymentSummary.isSplit) && (
+                <div className="flex items-center justify-between text-[11px] font-mono text-emerald-700 dark:text-emerald-300">
+                  <span>
+                    {paymentSummary.isSplit
+                      ? `Split: ${paymentSummary.activeRows.map((r) => `${formatSplitMethodName(r.method)} ${formatPHP(r.amount)}`).join(' + ')}`
+                      : 'Settled'}
+                  </span>
+                  {paymentSummary.changeDue > 0 && (
+                    <span className="font-bold shrink-0">Change: {formatPHP(paymentSummary.changeDue)}</span>
+                  )}
+                </div>
               )}
             </div>
 
             <button
-              disabled={!cart.length || submitting || cartComputation.missingIdLines.length > 0}
-              onClick={handleCheckout}
+              disabled={!cart.length || submitting || cartComputation.missingIdLines.length > 0 || !paymentSummary.isSettled}
+              onClick={() => handleCheckout()}
               className="w-full rounded-lg bg-emerald-600 py-3 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-40"
             >
               {submitting
                 ? 'Recording Sale & Deducting FIFO Stock...'
                 : cartComputation.missingIdLines.length > 0
                   ? 'Enter Discount ID # to Charge'
-                  : `Charge ${formatPHP(cartTotal)}`}
+                  : paymentSummary.nonCashExceedsTotal
+                    ? 'Check Non-Cash Split Amounts'
+                    : cart.length > 0 && paymentSummary.remainingBalance > 0
+                      ? `Allocate Remaining ${formatPHP(paymentSummary.remainingBalance)}`
+                      : paymentSummary.isSplit
+                        ? `Charge Split (${paymentSummary.activeRows.length} Methods) · ${formatPHP(cartTotal)}`
+                        : `Charge ${formatPHP(cartTotal)}`}
             </button>
           </div>
         </div>
@@ -2243,6 +2399,22 @@ export function PosAndKdsModule({
           }}
           onPrintSuccess={(msg) => {
             setFeedback({ type: 'ok', msg });
+          }}
+        />
+      )}
+
+      {/* Split Payment Checkout Modal */}
+      {showSplitModal && (
+        <SplitPaymentModal
+          isOpen={showSplitModal}
+          onClose={() => setShowSplitModal(false)}
+          orderTotal={cartTotal}
+          initialRows={paymentRows}
+          submitting={submitting}
+          onApply={(rows) => setPaymentRows(rows)}
+          onChargeNow={(rows) => {
+            setPaymentRows(rows);
+            void handleCheckout(rows);
           }}
         />
       )}

@@ -1,12 +1,29 @@
 import { signInWithEmailAndPassword } from 'firebase/auth';
 import { auth } from './firebase.ts';
+import {
+  normalizeWorkspaceConnectionMode,
+  shouldEnableTerminalModeForConnection,
+  WorkspaceConnectionConfigPayload,
+  WorkspaceConnectionMode,
+} from './workspaceConnection.ts';
 
 export const TERMINAL_MODE_STORAGE_KEY = 'maximus_bbq_terminal_mode';
 export const TERMINAL_STATION_EMAIL_STORAGE_KEY = 'maximus_bbq_terminal_station_email';
 export const TERMINAL_LOCATION_ID_STORAGE_KEY = 'maximus_bbq_terminal_location_id';
 export const TERMINAL_HARDWARE_UUID_STORAGE_KEY = 'maximus_bbq_hardware_uuid';
 
+let serverAutoConnectActive = false;
+
+export function setServerAutoConnectActive(active: boolean): void {
+  serverAutoConnectActive = Boolean(active);
+}
+
+export function isServerAutoConnectActive(): boolean {
+  return serverAutoConnectActive;
+}
+
 export interface TerminalServerStatus {
+  connectionMode: WorkspaceConnectionMode;
   credentialsConfigured: boolean;
   accessKeyConfigured: boolean;
   accessKeySource?: 'ENV' | 'SETUP_KEY' | 'NONE';
@@ -19,6 +36,7 @@ export interface TerminalServerStatus {
 export interface SilentTerminalAuthResult {
   ok: boolean;
   status: 'signed_in' | 'not_paired' | 'not_configured' | 'unverified' | 'error';
+  connectionMode?: WorkspaceConnectionMode;
   message?: string;
   stationEmail?: string;
   stationLocationId?: string;
@@ -83,22 +101,29 @@ export function isEnvForcedTerminalMode(): boolean {
 }
 
 export function isTerminalModeDevice(): boolean {
-  if (isEnvForcedTerminalMode()) return true;
+  const envForced = isEnvForcedTerminalMode();
+  let urlOverride: 'true' | 'false' | null = null;
+  let localPaired = false;
   try {
     const params = new URLSearchParams(window.location.search);
     const paramVal = params.get('terminal');
     if (paramVal === '1' || paramVal === 'true') {
       localStorage.setItem(TERMINAL_MODE_STORAGE_KEY, 'true');
-      return true;
-    }
-    if (paramVal === '0' || paramVal === 'false') {
+      urlOverride = 'true';
+    } else if (paramVal === '0' || paramVal === 'false') {
       localStorage.removeItem(TERMINAL_MODE_STORAGE_KEY);
-      return false;
+      urlOverride = 'false';
     }
-    return localStorage.getItem(TERMINAL_MODE_STORAGE_KEY) === 'true';
+    localPaired = localStorage.getItem(TERMINAL_MODE_STORAGE_KEY) === 'true';
   } catch {
-    return false;
+    // ignore storage/window access issues
   }
+  return shouldEnableTerminalModeForConnection({
+    connectionMode: serverAutoConnectActive ? 'AUTO_CONNECT' : 'PAIRED_ONLY',
+    localDevicePaired: localPaired,
+    envForced,
+    urlParamOverride: urlOverride,
+  });
 }
 
 export function setTerminalModeEnabled(
@@ -179,9 +204,16 @@ async function terminalApiCall<T>(path: string, init: RequestInit = {}): Promise
 
 export async function fetchTerminalStatus(): Promise<TerminalServerStatus> {
   try {
-    return await terminalApiCall<TerminalServerStatus>('/terminal/status', { method: 'GET' });
+    const res = await terminalApiCall<TerminalServerStatus>('/terminal/status', { method: 'GET' });
+    const connectionMode = normalizeWorkspaceConnectionMode(res.connectionMode);
+    setServerAutoConnectActive(connectionMode === 'AUTO_CONNECT');
+    return {
+      ...res,
+      connectionMode,
+    };
   } catch {
     return {
+      connectionMode: serverAutoConnectActive ? 'AUTO_CONNECT' : 'PAIRED_ONLY',
       credentialsConfigured: false,
       accessKeyConfigured: false,
       accessKeySource: 'NONE',
@@ -191,6 +223,23 @@ export async function fetchTerminalStatus(): Promise<TerminalServerStatus> {
       stationLocationId: '',
     };
   }
+}
+
+export async function updateWorkspaceConnectionConfig(
+  payload: WorkspaceConnectionConfigPayload,
+): Promise<TerminalServerStatus & { ok: boolean }> {
+  const idToken = await auth.currentUser?.getIdToken().catch(() => '');
+  const res = await terminalApiCall<TerminalServerStatus & { ok: boolean }>('/terminal/workspace-config', {
+    method: 'PUT',
+    headers: idToken ? { Authorization: `Bearer ${idToken}` } : {},
+    body: JSON.stringify(payload),
+  });
+  const connectionMode = normalizeWorkspaceConnectionMode(res.connectionMode);
+  setServerAutoConnectActive(connectionMode === 'AUTO_CONNECT');
+  return {
+    ...res,
+    connectionMode,
+  };
 }
 
 export async function claimTerminalPasscode(passcode: string): Promise<{ ok: boolean; devicePaired: boolean; hardwareUuid?: string }> {
@@ -267,10 +316,13 @@ export async function attemptSilentTerminalFirebaseSignIn(): Promise<SilentTermi
       });
     }
 
+    const resolvedMode = normalizeWorkspaceConnectionMode(data?.connectionMode);
+
     if (!data?.configured || !data?.email || !data?.password) {
       return {
         ok: false,
         status: 'not_configured',
+        connectionMode: resolvedMode,
         message: 'Background terminal Firebase credentials are not configured on the server yet.',
         stationEmail: data?.stationEmail || '',
         stationLocationId: data?.stationLocationId || '',
@@ -282,6 +334,7 @@ export async function attemptSilentTerminalFirebaseSignIn(): Promise<SilentTermi
       return {
         ok: false,
         status: 'unverified',
+        connectionMode: resolvedMode,
         message:
           'The Terminal Firebase service user email is not marked verified yet. Verify the email in Firebase Auth before using this terminal.',
         stationEmail: data?.stationEmail || '',
@@ -292,6 +345,7 @@ export async function attemptSilentTerminalFirebaseSignIn(): Promise<SilentTermi
     return {
       ok: true,
       status: 'signed_in',
+      connectionMode: resolvedMode,
       stationEmail: data?.stationEmail || '',
       stationLocationId: data?.stationLocationId || '',
     };

@@ -712,8 +712,22 @@ export function buildClientEscPosReceiptBytes(
   const payments = Array.isArray(receipt.payments) ? receipt.payments : [];
   if (payments.length > 0) {
     line(hr);
+    if (payments.length > 1) {
+      line(`SPLIT PAYMENTS (${payments.length}):`);
+    }
+    let totalPaid = 0;
     for (const p of payments) {
-      line(formatEscPosTwoCol(`Paid (${String(p.method || 'CASH')}):`, fmtMoney(p.amount), cols));
+      const amt = Number(p.amount || 0);
+      totalPaid += amt;
+      const refTag = p.reference ? ` #${sanitizeEscPosText(String(p.reference), 12)}` : '';
+      line(formatEscPosTwoCol(`Paid (${String(p.method || 'CASH')}${refTag}):`, fmtMoney(amt), cols));
+    }
+    const changeAmt = Math.max(0, Math.round((totalPaid - Number(receipt.totalAmount || 0)) * 100) / 100);
+    if (payments.length > 1 || changeAmt > 0) {
+      line(formatEscPosTwoCol('TOTAL TENDERED:', fmtMoney(totalPaid), cols));
+    }
+    if (changeAmt > 0) {
+      line(formatEscPosTwoCol('CHANGE:', fmtMoney(changeAmt), cols));
     }
   }
   line(hr);
