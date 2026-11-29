@@ -3,6 +3,7 @@ import { db } from './db.ts';
 import { buildThresholdNotification, evaluateIngredientThreshold } from '../src/lib/inventoryAlerts.ts';
 import { buildWeeklyFoodCostSeries } from '../src/lib/financeCharts.ts';
 import { buildPredictiveProcurementPlan, SupplierQuoteOption } from '../src/lib/predictiveProcurement.ts';
+import { getDiscountPresetMeta, isDiscountEligibleCategory } from '../src/lib/posDiscount.ts';
 
 const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
 const round4 = (n: number) => Math.round((n + Number.EPSILON) * 10000) / 10000;
@@ -381,6 +382,8 @@ export function processSale(
       quantity: number;
       modifiers?: Array<{ id: string; name: string; priceDelta: number }>;
       kitchenNotes?: string;
+      discountType?: string;
+      discountIdNumber?: string;
     }>;
     payments: Array<{ method: string; amount: number; referenceNo?: string }>;
   },
@@ -405,14 +408,17 @@ export function processSale(
     let subtotal = 0;
     let totalTax = 0;
     let totalCogs = 0;
+    let grossTotal = 0;
+    let itemDiscountsTotal = 0;
 
     const preparedItems: any[] = [];
 
     for (const line of dto.items) {
       const prod = db
         .prepare(`
-          SELECT p.*, tc.rate_percent, tc.is_inclusive, tc.is_active AS tax_active
+          SELECT p.*, c.name AS category_name, tc.rate_percent, tc.is_inclusive, tc.is_active AS tax_active
           FROM products p
+          LEFT JOIN categories c ON c.id = p.category_id
           LEFT JOIN tax_configs tc ON tc.id = p.tax_config_id
           WHERE p.id = ?
         `)
@@ -433,21 +439,18 @@ export function processSale(
       const modPrice = dbMods.reduce((s, m) => s + m.price_delta, 0);
       const unitPrice = round2(prod.base_price + (variant?.price_delta || 0) + modPrice);
       const grossLine = round2(unitPrice * line.quantity);
+      grossTotal = round2(grossTotal + grossLine);
 
-      let lineTax = 0;
-      if (prod.tax_active && prod.rate_percent > 0) {
-        const r = prod.rate_percent / 100;
-        if (prod.is_inclusive) {
-          lineTax = round2(grossLine - grossLine / (1 + r));
-          subtotal += round2(grossLine - lineTax);
-        } else {
-          lineTax = round2(grossLine * r);
-          subtotal += grossLine;
-        }
-      } else {
-        subtotal += grossLine;
+      const eligible = isDiscountEligibleCategory(prod.category_name);
+      const reqDiscType = String(line.discountType || '').trim().toUpperCase();
+      const preset = eligible ? getDiscountPresetMeta(reqDiscType) : null;
+      const discountIdNumber = preset ? String(line.discountIdNumber || '').trim().slice(0, 60) : '';
+      if (preset && !discountIdNumber) {
+        throw new Error(`ID Number is required for ${preset.label} discount on ${prod.name}.`);
       }
-      totalTax += lineTax;
+      const itemDiscountAmount = preset ? round2(grossLine * preset.rate) : 0;
+      itemDiscountsTotal = round2(itemDiscountsTotal + itemDiscountAmount);
+      const netLineTotal = round2(Math.max(0, grossLine - itemDiscountAmount));
 
       // BOM Recipe deduction
       const recipe = db.prepare('SELECT * FROM recipes WHERE product_id = ?').get(prod.id) as any;
@@ -513,17 +516,74 @@ export function processSale(
         variantId: variant?.id || null,
         productName: prod.name,
         variantName: variant?.name || 'Standard',
+        product_name: prod.name,
+        variant_name: variant?.name || 'Standard',
         quantity: line.quantity,
         unitPrice,
+        unit_price: unitPrice,
         lineTotal: grossLine,
+        line_total: grossLine,
         cogsAmount: itemCogs,
         modifiersJson: JSON.stringify(line.modifiers || []),
         kitchenNotes: line.kitchenNotes || null,
+        discountType: preset ? preset.id : null,
+        discount_type: preset ? preset.id : null,
+        discountLabel: preset ? preset.label : null,
+        discount_label: preset ? preset.label : null,
+        discountPct: preset ? preset.pct : 0,
+        discount_pct: preset ? preset.pct : 0,
+        discountIdNumber: discountIdNumber || null,
+        discount_id_number: discountIdNumber || null,
+        discountAmount: itemDiscountAmount,
+        discount_amount: itemDiscountAmount,
+        netLineTotal,
+        net_line_total: netLineTotal,
+        _taxActive: Boolean(prod.tax_active),
+        _ratePercent: Number(prod.rate_percent || 0),
+        _isInclusive: Boolean(prod.is_inclusive),
       });
     }
 
-    const discount = round2(dto.discountAmount || 0);
-    const totalAmount = round2(Math.max(0, subtotal + totalTax - discount));
+    const discount =
+      itemDiscountsTotal > 0
+        ? round2(itemDiscountsTotal)
+        : round2(Math.min(grossTotal, Math.max(0, Number(dto.discountAmount || 0))));
+
+    if (itemDiscountsTotal === 0 && discount > 0 && grossTotal > 0) {
+      let remaining = discount;
+      preparedItems.forEach((pi, idx) => {
+        const share =
+          idx === preparedItems.length - 1
+            ? remaining
+            : round2((pi.lineTotal / grossTotal) * discount);
+        remaining = round2(remaining - share);
+        pi.netLineTotal = round2(Math.max(0, pi.lineTotal - share));
+        pi.net_line_total = pi.netLineTotal;
+      });
+    }
+
+    for (const pi of preparedItems) {
+      const taxableBase = pi.netLineTotal;
+      let lineTax = 0;
+      if (pi._taxActive && pi._ratePercent > 0) {
+        const r = pi._ratePercent / 100;
+        if (pi._isInclusive) {
+          lineTax = round2(taxableBase - taxableBase / (1 + r));
+          subtotal = round2(subtotal + (taxableBase - lineTax));
+        } else {
+          lineTax = round2(taxableBase * r);
+          subtotal = round2(subtotal + taxableBase);
+        }
+      } else {
+        subtotal = round2(subtotal + taxableBase);
+      }
+      totalTax = round2(totalTax + lineTax);
+      delete pi._taxActive;
+      delete pi._ratePercent;
+      delete pi._isInclusive;
+    }
+
+    const totalAmount = round2(Math.max(0, subtotal + totalTax));
     const paidSum = round2((dto.payments || []).reduce((s, p) => s + p.amount, 0));
     if (paidSum < totalAmount) {
       throw new Error(`Payment (${paidSum}) is less than order total (${totalAmount})`);
@@ -555,8 +615,8 @@ export function processSale(
     );
 
     const insSI = db.prepare(`
-      INSERT INTO sale_items (id, sale_id, product_id, variant_id, product_name, variant_name, quantity, unit_price, line_total, cogs_amount, modifiers_json, kitchen_notes)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO sale_items (id, sale_id, product_id, variant_id, product_name, variant_name, quantity, unit_price, line_total, cogs_amount, modifiers_json, kitchen_notes, discount_type, discount_label, discount_pct, discount_id_number, discount_amount, net_line_total)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     for (const pi of preparedItems) {
       insSI.run(
@@ -572,6 +632,12 @@ export function processSale(
         pi.cogsAmount,
         pi.modifiersJson,
         pi.kitchenNotes,
+        pi.discountType,
+        pi.discountLabel,
+        pi.discountPct,
+        pi.discountIdNumber,
+        pi.discountAmount,
+        pi.netLineTotal,
       );
     }
 
@@ -610,7 +676,7 @@ export function processSale(
         insJL.run(randomUUID(), jeId, p.method === 'CASH' ? cashAcc : bankAcc!, settle, 0, `${p.method} payment`);
         rem = round2(rem - settle);
       }
-      const netRev = round2(Math.max(0, subtotal - discount));
+      const netRev = round2(Math.max(0, subtotal));
       insJL.run(randomUUID(), jeId, revAcc, 0, netRev, 'Food & Beverage Sales');
       if (totalTax > 0 && taxAcc) {
         insJL.run(randomUUID(), jeId, taxAcc, 0, round2(totalTax), 'Output Tax Payable');
@@ -634,16 +700,32 @@ export function processSale(
   return tx();
 }
 
-export function refundSale(saleId: string, reason: string, userId: string, userName: string) {
+export function refundSale(
+  saleId: string,
+  reason: string,
+  userId: string,
+  userName: string,
+  authMeta?: {
+    authorizedByName?: string;
+    authorizedByRole?: string;
+    pinVerified?: boolean;
+  },
+) {
   return db.transaction(() => {
     const sale = db.prepare('SELECT * FROM sales WHERE id = ?').get(saleId) as any;
     if (!sale) throw new Error('Sale not found');
     if (sale.status === 'REFUNDED') throw new Error('Sale already refunded');
 
+    const approvalMeta = authMeta?.authorizedByName
+      ? authMeta.pinVerified
+        ? ` | Approved by: ${authMeta.authorizedByName}${authMeta.authorizedByRole ? ` (${authMeta.authorizedByRole})` : ''}`
+        : ` | Authorized by: ${authMeta.authorizedByName}`
+      : '';
+
     db.prepare('UPDATE sales SET status = ?, kds_status = ?, notes = ? WHERE id = ?').run(
       'REFUNDED',
       'CANCELLED',
-      `${sale.notes || ''} [REFUNDED: ${reason}]`.trim(),
+      `${sale.notes || ''} [REFUNDED: ${reason}${approvalMeta}]`.trim().slice(0, 500),
       saleId,
     );
 
@@ -664,8 +746,20 @@ export function refundSale(saleId: string, reason: string, userId: string, userN
       }
     }
 
-    writeAuditLog(userId, userName, 'REFUND_SALE', 'Sale', saleId, { receiptNumber: sale.receipt_number, reason });
-    return db.prepare('SELECT * FROM sales WHERE id = ?').get(saleId);
+    writeAuditLog(userId, userName, 'REFUND_SALE', 'Sale', saleId, {
+      receiptNumber: sale.receipt_number,
+      reason,
+      requestedBy: userName,
+      authorizedBy: authMeta?.authorizedByName || userName,
+      authorizedByRole: authMeta?.authorizedByRole || undefined,
+      pinVerified: Boolean(authMeta?.pinVerified),
+    });
+    const updated = db.prepare('SELECT * FROM sales WHERE id = ?').get(saleId) as any;
+    return {
+      ...updated,
+      items: db.prepare('SELECT * FROM sale_items WHERE sale_id = ?').all(saleId),
+      payments: db.prepare('SELECT * FROM payments WHERE sale_id = ?').all(saleId),
+    };
   })();
 }
 

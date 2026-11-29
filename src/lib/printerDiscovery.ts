@@ -70,6 +70,17 @@ export interface ThermalReceiptLineItem {
   qty: number;
   price: number;
   lineTotal: number;
+  discountLabel?: string;
+  discountIdNumber?: string;
+  discountAmount?: number;
+  netLineTotal?: number;
+}
+
+export interface ThermalReceiptDiscountBreakdown {
+  discountLabel: string;
+  discountIdNumber?: string;
+  baseAmount: number;
+  discountAmount: number;
 }
 
 export interface ThermalReceiptPayload {
@@ -77,12 +88,15 @@ export interface ThermalReceiptPayload {
   locationName?: string;
   locationAddress?: string;
   receiptNumber: string;
+  status?: string;
   soldAt?: string;
   cashierName?: string;
   customerName?: string | null;
   orderChannel?: string;
   buzzerNumber?: string | null;
   items: ThermalReceiptLineItem[];
+  grossSales?: number;
+  discountBreakdowns?: ThermalReceiptDiscountBreakdown[];
   subtotal: number;
   taxAmount: number;
   discountAmount: number;
@@ -629,6 +643,13 @@ export function buildClientEscPosReceiptBytes(
   chunks.push(new Uint8Array([0x1b, 0x45, 0x00])); // Bold OFF
   if (receipt.locationName) line(sanitizeEscPosText(receipt.locationName, cols));
   if (receipt.locationAddress) line(sanitizeEscPosText(receipt.locationAddress, cols));
+  const isRefunded = String(receipt.status || '').toUpperCase() === 'REFUNDED';
+  if (isRefunded) {
+    line(hr);
+    chunks.push(new Uint8Array([0x1b, 0x45, 0x01])); // Bold ON
+    line('*** REFUNDED ***');
+    chunks.push(new Uint8Array([0x1b, 0x45, 0x00])); // Bold OFF
+  }
   line(hr);
 
   chunks.push(new Uint8Array([0x1b, 0x61, 0x00])); // Left
@@ -649,13 +670,41 @@ export function buildClientEscPosReceiptBytes(
     const qty = Number(it.qty || 0);
     line(sanitizeEscPosText(it.name || 'Item', cols));
     line(formatEscPosTwoCol(`  ${qty} x ${Number(it.price || 0).toFixed(2)}`, fmtMoney(it.lineTotal), cols));
+    if (Number(it.discountAmount || 0) > 0) {
+      const discTag = it.discountLabel || 'Discount';
+      const idStr = it.discountIdNumber ? ` [ID:${it.discountIdNumber}]` : '';
+      line(
+        formatEscPosTwoCol(
+          `  Less ${sanitizeEscPosText(`${discTag}${idStr}`, Math.max(10, cols - 14))}`,
+          `-${fmtMoney(it.discountAmount)}`,
+          cols,
+        ),
+      );
+      if (it.netLineTotal !== undefined) {
+        line(formatEscPosTwoCol('  Net Item:', fmtMoney(it.netLineTotal), cols));
+      }
+    }
   }
   line(hr);
-  line(formatEscPosTwoCol('Subtotal:', fmtMoney(receipt.subtotal), cols));
+  const grossSales =
+    receipt.grossSales !== undefined
+      ? Number(receipt.grossSales)
+      : Number(receipt.totalAmount || 0) + Number(receipt.discountAmount || 0);
   if (Number(receipt.discountAmount || 0) > 0) {
-    line(formatEscPosTwoCol('Discount:', `-${fmtMoney(receipt.discountAmount)}`, cols));
+    line(formatEscPosTwoCol('Gross Sales:', fmtMoney(grossSales), cols));
+    const breakdowns = Array.isArray(receipt.discountBreakdowns) ? receipt.discountBreakdowns : [];
+    for (const b of breakdowns) {
+      const label = sanitizeEscPosText(b.discountLabel || 'Discount', Math.max(10, cols - 12));
+      line(formatEscPosTwoCol(label, `-${fmtMoney(b.discountAmount)}`, cols));
+      if (b.discountIdNumber) {
+        line(`  ID No: ${sanitizeEscPosText(b.discountIdNumber, Math.max(8, cols - 9))}`);
+      }
+    }
+    line(formatEscPosTwoCol('Total Discount:', `-${fmtMoney(receipt.discountAmount)}`, cols));
+    line(formatEscPosTwoCol('Net Sales:', fmtMoney(receipt.totalAmount), cols));
   }
-  line(formatEscPosTwoCol('VAT / Tax:', fmtMoney(receipt.taxAmount), cols));
+  line(formatEscPosTwoCol('VATable Sales:', fmtMoney(receipt.subtotal), cols));
+  line(formatEscPosTwoCol('VAT (12%):', fmtMoney(receipt.taxAmount), cols));
   chunks.push(new Uint8Array([0x1b, 0x45, 0x01])); // Bold ON
   line(formatEscPosTwoCol('TOTAL DUE:', fmtMoney(receipt.totalAmount), cols));
   chunks.push(new Uint8Array([0x1b, 0x45, 0x00])); // Bold OFF
@@ -669,6 +718,11 @@ export function buildClientEscPosReceiptBytes(
   }
   line(hr);
   chunks.push(new Uint8Array([0x1b, 0x61, 0x01])); // Center
+  if (isRefunded) {
+    chunks.push(new Uint8Array([0x1b, 0x45, 0x01])); // Bold ON
+    line('*** REFUNDED RECEIPT ***');
+    chunks.push(new Uint8Array([0x1b, 0x45, 0x00])); // Bold OFF
+  }
   line('THANK YOU FOR DINING WITH US!');
   if (receipt.shareUrl) {
     line('Digital Receipt Available Online');

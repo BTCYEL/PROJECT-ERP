@@ -425,7 +425,13 @@ export function initSchema() {
       line_total REAL NOT NULL,
       cogs_amount REAL NOT NULL DEFAULT 0,
       modifiers_json TEXT,
-      kitchen_notes TEXT
+      kitchen_notes TEXT,
+      discount_type TEXT,
+      discount_label TEXT,
+      discount_pct REAL NOT NULL DEFAULT 0,
+      discount_id_number TEXT,
+      discount_amount REAL NOT NULL DEFAULT 0,
+      net_line_total REAL
     );
 
     CREATE TABLE IF NOT EXISTS payments (
@@ -667,6 +673,12 @@ export function initSchema() {
   ensureColumn('terminal_presence', 'remote_command', 'TEXT');
   ensureColumn('terminal_presence', 'command_timestamp', 'TEXT');
   ensureColumn('terminal_presence', 'latency_ms', 'INTEGER');
+  ensureColumn('sale_items', 'discount_type', 'TEXT');
+  ensureColumn('sale_items', 'discount_label', 'TEXT');
+  ensureColumn('sale_items', 'discount_pct', 'REAL NOT NULL DEFAULT 0');
+  ensureColumn('sale_items', 'discount_id_number', 'TEXT');
+  ensureColumn('sale_items', 'discount_amount', 'REAL NOT NULL DEFAULT 0');
+  ensureColumn('sale_items', 'net_line_total', 'REAL');
 
   db.exec(`
     INSERT OR IGNORE INTO terminal_presence (id, location_id, hardware_uuid, terminal_name, current_user_name, current_role_name, ip_address, terminal_status, latency_ms, last_seen_at)

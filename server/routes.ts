@@ -25,6 +25,7 @@ import {
 import { AuthUser, PERMISSIONS } from '../src/types/erp.ts';
 import { findScheduleCandidateConflicts, formatOverlapDuration, ShiftWindowLike } from '../src/lib/shiftConflicts.ts';
 import { evaluateIngredientThreshold } from '../src/lib/inventoryAlerts.ts';
+import { isRefundAuthorizerRole, requiresRefundSupervisorPin } from '../src/lib/refundAuth.ts';
 
 declare global {
   namespace Express {
@@ -1302,6 +1303,13 @@ function buildEscPosReceiptBuffer(paperWidthMm: 58 | 80, receipt: any): Buffer {
   chunks.push(Buffer.from([0x1b, 0x45, 0x00])); // Bold OFF
   if (receipt.locationName) line(sanitizeEscPosText(receipt.locationName, cols));
   if (receipt.locationAddress) line(sanitizeEscPosText(receipt.locationAddress, cols));
+  const isRefunded = String(receipt.status || '').toUpperCase() === 'REFUNDED';
+  if (isRefunded) {
+    line(hr);
+    chunks.push(Buffer.from([0x1b, 0x45, 0x01])); // Bold ON
+    line('*** REFUNDED ***');
+    chunks.push(Buffer.from([0x1b, 0x45, 0x00])); // Bold OFF
+  }
   line(hr);
 
   chunks.push(Buffer.from([0x1b, 0x61, 0x00])); // Left
@@ -1323,13 +1331,41 @@ function buildEscPosReceiptBuffer(paperWidthMm: 58 | 80, receipt: any): Buffer {
     const name = sanitizeEscPosText(it.name || 'Item', cols);
     line(name);
     line(formatEscPosTwoCol(`  ${qty} x ${Number(it.price || 0).toFixed(2)}`, fmtMoney(it.lineTotal), cols));
+    if (Number(it.discountAmount || 0) > 0) {
+      const discTag = it.discountLabel || 'Discount';
+      const idStr = it.discountIdNumber ? ` [ID:${it.discountIdNumber}]` : '';
+      line(
+        formatEscPosTwoCol(
+          `  Less ${sanitizeEscPosText(`${discTag}${idStr}`, Math.max(10, cols - 14))}`,
+          `-${fmtMoney(it.discountAmount)}`,
+          cols,
+        ),
+      );
+      if (it.netLineTotal !== undefined) {
+        line(formatEscPosTwoCol('  Net Item:', fmtMoney(it.netLineTotal), cols));
+      }
+    }
   }
   line(hr);
-  line(formatEscPosTwoCol('Subtotal:', fmtMoney(receipt.subtotal), cols));
+  const grossSales =
+    receipt.grossSales !== undefined
+      ? Number(receipt.grossSales)
+      : Number(receipt.totalAmount || 0) + Number(receipt.discountAmount || 0);
   if (Number(receipt.discountAmount || 0) > 0) {
-    line(formatEscPosTwoCol('Discount:', `-${fmtMoney(receipt.discountAmount)}`, cols));
+    line(formatEscPosTwoCol('Gross Sales:', fmtMoney(grossSales), cols));
+    const breakdowns = Array.isArray(receipt.discountBreakdowns) ? receipt.discountBreakdowns : [];
+    for (const b of breakdowns) {
+      const label = sanitizeEscPosText(b.discountLabel || 'Discount', Math.max(10, cols - 12));
+      line(formatEscPosTwoCol(label, `-${fmtMoney(b.discountAmount)}`, cols));
+      if (b.discountIdNumber) {
+        line(`  ID No: ${sanitizeEscPosText(b.discountIdNumber, Math.max(8, cols - 9))}`);
+      }
+    }
+    line(formatEscPosTwoCol('Total Discount:', `-${fmtMoney(receipt.discountAmount)}`, cols));
+    line(formatEscPosTwoCol('Net Sales:', fmtMoney(receipt.totalAmount), cols));
   }
-  line(formatEscPosTwoCol('VAT / Tax:', fmtMoney(receipt.taxAmount), cols));
+  line(formatEscPosTwoCol('VATable Sales:', fmtMoney(receipt.subtotal), cols));
+  line(formatEscPosTwoCol('VAT (12%):', fmtMoney(receipt.taxAmount), cols));
   chunks.push(Buffer.from([0x1b, 0x45, 0x01])); // Bold ON
   line(formatEscPosTwoCol('TOTAL DUE:', fmtMoney(receipt.totalAmount), cols));
   chunks.push(Buffer.from([0x1b, 0x45, 0x00])); // Bold OFF
@@ -1343,6 +1379,11 @@ function buildEscPosReceiptBuffer(paperWidthMm: 58 | 80, receipt: any): Buffer {
   }
   line(hr);
   chunks.push(Buffer.from([0x1b, 0x61, 0x01])); // Center
+  if (isRefunded) {
+    chunks.push(Buffer.from([0x1b, 0x45, 0x01])); // Bold ON
+    line('*** REFUNDED RECEIPT ***');
+    chunks.push(Buffer.from([0x1b, 0x45, 0x00])); // Bold OFF
+  }
   line('THANK YOU FOR DINING WITH US!');
   if (receipt.shareUrl) {
     line('Digital Receipt Available Online');
@@ -1602,7 +1643,7 @@ apiRouter.post('/pos/sales/sync-offline', requirePerm(PERMISSIONS.POS_SELL), (re
   }
 });
 
-apiRouter.get('/pos/sales', requirePerm(PERMISSIONS.POS_SELL), (req, res) => {
+apiRouter.get('/pos/sales', requireAnyPerm(PERMISSIONS.POS_SELL, PERMISSIONS.KDS_MANAGE, PERMISSIONS.POS_REFUND), (req, res) => {
   const locationId = req.query.locationId as string | undefined;
   const sales = db
     .prepare(`
@@ -1625,9 +1666,92 @@ apiRouter.get('/pos/sales', requirePerm(PERMISSIONS.POS_SELL), (req, res) => {
   res.json(enriched);
 });
 
-apiRouter.post('/pos/sales/:id/refund', requirePerm(PERMISSIONS.POS_REFUND), (req, res) => {
+apiRouter.post('/pos/sales/:id/refund', requireAnyPerm(PERMISSIONS.POS_REFUND, PERMISSIONS.POS_SELL, PERMISSIONS.KDS_MANAGE), (req, res) => {
   try {
-    const updated = refundSale(req.params.id, req.body?.reason || 'Manager authorized refund', req.authUser!.id, req.authUser!.fullName);
+    const needsSupervisorPin = requiresRefundSupervisorPin(req.authUser);
+    let authorizedByName = req.authUser!.fullName;
+    let authorizedByRole = req.authUser!.roleName;
+
+    if (needsSupervisorPin) {
+      const pin = String(req.body?.authorizerPin || '').trim();
+      const authorizerId = String(req.body?.authorizerId || '').trim();
+      if (!/^\d{4,6}$/.test(pin)) {
+        res.status(400).json({ error: 'Manager, Supervisor, Owner, or System Admin 4–6 digit Shift PIN is required to confirm refund.' });
+        return;
+      }
+
+      const candidates = (
+        db
+          .prepare(`
+            SELECT u.id, u.full_name, u.shift_pin_hash, u.failed_login_attempts, u.locked_until,
+                   r.code AS role_code, r.name AS role_name
+            FROM users u
+            JOIN roles r ON r.id = u.role_id
+            WHERE u.is_active = 1
+          `)
+          .all() as any[]
+      ).filter((u) => isRefundAuthorizerRole(u.role_code, u.role_name));
+
+      if (authorizerId) {
+        const target = candidates.find((u) => u.id === authorizerId);
+        if (!target) {
+          res.status(403).json({ error: 'Selected authorizer must be an active Manager, Supervisor, Owner, or System Admin.' });
+          return;
+        }
+        const lockLeft = checkSqlLockout(target);
+        if (lockLeft) {
+          res.status(423).json({ error: `${target.full_name} is locked for ${lockLeft} due to failed PIN attempts.` });
+          return;
+        }
+        if (!target.shift_pin_hash) {
+          res.status(400).json({ error: `No Shift PIN configured for ${target.full_name}. Set a Shift PIN in User Control.` });
+          return;
+        }
+        if (!bcrypt.compareSync(pin, target.shift_pin_hash)) {
+          const fail = recordSqlFailure(target, 'REFUND_PIN_FAILED');
+          res.status(fail.locked ? 423 : 401).json({
+            error: fail.locked
+              ? 'Too many failed attempts. Account locked for 5 minutes.'
+              : `Invalid Manager, Supervisor, Owner, or System Admin Shift PIN. (${fail.remaining} attempt${fail.remaining === 1 ? '' : 's'} left)`,
+          });
+          return;
+        }
+        clearSqlFailures(target.id);
+        authorizedByName = target.full_name;
+        authorizedByRole = target.role_name;
+      } else {
+        const withPin = candidates.filter((u) => Boolean(u.shift_pin_hash));
+        if (withPin.length === 0) {
+          res.status(400).json({ error: 'No Manager, Supervisor, Owner, or System Admin has a Shift PIN configured. Set a Shift PIN in User Control first.' });
+          return;
+        }
+        const unlocked = withPin.filter((u) => !checkSqlLockout(u));
+        if (unlocked.length === 0) {
+          res.status(423).json({ error: 'All eligible Manager/Supervisor/Owner/Admin accounts are temporarily locked. Try again later.' });
+          return;
+        }
+        const matched = unlocked.find((u) => bcrypt.compareSync(pin, u.shift_pin_hash));
+        if (!matched) {
+          res.status(401).json({ error: 'Invalid Manager, Supervisor, Owner, or System Admin Shift PIN.' });
+          return;
+        }
+        clearSqlFailures(matched.id);
+        authorizedByName = matched.full_name;
+        authorizedByRole = matched.role_name;
+      }
+    }
+
+    const updated = refundSale(
+      req.params.id,
+      String(req.body?.reason || 'Manager authorized refund').trim() || 'Manager authorized refund',
+      req.authUser!.id,
+      req.authUser!.fullName,
+      {
+        authorizedByName,
+        authorizedByRole,
+        pinVerified: needsSupervisorPin,
+      },
+    );
     res.json(updated);
   } catch (err: any) {
     res.status(400).json({ error: err.message });

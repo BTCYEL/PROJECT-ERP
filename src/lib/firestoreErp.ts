@@ -21,6 +21,8 @@ import { findScheduleCandidateConflicts, formatOverlapDuration, ShiftWindowLike 
 import { buildThresholdNotification, evaluateIngredientThreshold } from './inventoryAlerts.ts';
 import { buildWeeklyFoodCostSeries } from './financeCharts.ts';
 import { buildPredictiveProcurementPlan, SupplierQuoteOption } from './predictiveProcurement.ts';
+import { getDiscountPresetMeta, isDiscountEligibleCategory } from './posDiscount.ts';
+import { isRefundAuthorizerRole, requiresRefundSupervisorPin } from './refundAuth.ts';
 import {
   ALL_HUDDLE_CHANNELS,
   canBroadcastDailyHuddle,
@@ -2439,6 +2441,8 @@ async function processSaleFirestore(snap: WorkspaceSnapshot, dto: any, user: Aut
   let subtotal = 0;
   let totalTax = 0;
   let totalCogs = 0;
+  let grossTotal = 0;
+  let itemDiscountsTotal = 0;
   const preparedItems: any[] = [];
 
   for (const line of dto.items) {
@@ -2446,6 +2450,8 @@ async function processSaleFirestore(snap: WorkspaceSnapshot, dto: any, user: Aut
     const prod = snap.products.find((p) => p.id === prodDocId);
     if (!prod) throw new Error(`Product ${line.productId} not found`);
 
+    const cat = snap.categories.find((c) => c.id === prod.categoryId);
+    const catName = cat?.name || '';
     const tc = prod.taxConfigId ? snap.taxConfigs.find((t) => t.id === prod.taxConfigId) : null;
     const variant = line.variantId ? (prod.variants || []).find((v: any) => v.id === line.variantId) : null;
     const modIds = new Set((line.modifiers || []).map((m: any) => m.id));
@@ -2454,21 +2460,18 @@ async function processSaleFirestore(snap: WorkspaceSnapshot, dto: any, user: Aut
     const modPrice = dbMods.reduce((s: number, m: any) => s + Number(m.priceDelta || 0), 0);
     const unitPrice = round2(Number(prod.basePrice) + Number(variant?.priceDelta || 0) + modPrice);
     const grossLine = round2(unitPrice * Number(line.quantity));
+    grossTotal = round2(grossTotal + grossLine);
 
-    let lineTax = 0;
-    if (tc && tc.isActive && tc.ratePercent > 0) {
-      const r = tc.ratePercent / 100;
-      if (tc.isInclusive) {
-        lineTax = round2(grossLine - grossLine / (1 + r));
-        subtotal += round2(grossLine - lineTax);
-      } else {
-        lineTax = round2(grossLine * r);
-        subtotal += grossLine;
-      }
-    } else {
-      subtotal += grossLine;
+    const eligible = isDiscountEligibleCategory(catName);
+    const reqDiscType = String(line.discountType || '').trim().toUpperCase();
+    const preset = eligible ? getDiscountPresetMeta(reqDiscType) : null;
+    const discountIdNumber = preset ? String(line.discountIdNumber || '').trim().slice(0, 60) : '';
+    if (preset && !discountIdNumber) {
+      throw new Error(`ID Number is required for ${preset.label} discount on ${prod.name}.`);
     }
-    totalTax += lineTax;
+    const itemDiscountAmount = preset ? round2(grossLine * preset.rate) : 0;
+    itemDiscountsTotal = round2(itemDiscountsTotal + itemDiscountAmount);
+    const netLineTotal = round2(Math.max(0, grossLine - itemDiscountAmount));
 
     let itemCogs = 0;
     const portionMult = Number(variant?.portionMultiplier || 1);
@@ -2520,17 +2523,58 @@ async function processSaleFirestore(snap: WorkspaceSnapshot, dto: any, user: Aut
       variantId: variant?.id || null,
       productName: prod.name,
       variantName: variant?.name || 'Standard',
+      categoryName: catName,
       quantity: Number(line.quantity),
       unitPrice,
       lineTotal: grossLine,
       cogsAmount: itemCogs,
       modifiers: (line.modifiers || []).map((m: any) => ({ id: m.id, name: m.name, priceDelta: Number(m.priceDelta || 0) })),
       kitchenNotes: line.kitchenNotes || null,
+      discountType: preset ? preset.id : null,
+      discountLabel: preset ? preset.label : null,
+      discountPct: preset ? preset.pct : 0,
+      discountIdNumber: discountIdNumber || null,
+      discountAmount: itemDiscountAmount,
+      netLineTotal,
+      _tc: tc,
     });
   }
 
-  const discount = round2(Number(dto.discountAmount || 0));
-  const totalAmount = round2(Math.max(0, subtotal + totalTax - discount));
+  const discount =
+    itemDiscountsTotal > 0
+      ? round2(itemDiscountsTotal)
+      : round2(Math.min(grossTotal, Math.max(0, Number(dto.discountAmount || 0))));
+
+  if (itemDiscountsTotal === 0 && discount > 0 && grossTotal > 0) {
+    let remaining = discount;
+    preparedItems.forEach((pi, idx) => {
+      const share = idx === preparedItems.length - 1 ? remaining : round2((pi.lineTotal / grossTotal) * discount);
+      remaining = round2(remaining - share);
+      pi.netLineTotal = round2(Math.max(0, pi.lineTotal - share));
+    });
+  }
+
+  for (const pi of preparedItems) {
+    const tc = pi._tc;
+    const taxableBase = pi.netLineTotal;
+    let lineTax = 0;
+    if (tc && tc.isActive && tc.ratePercent > 0) {
+      const r = tc.ratePercent / 100;
+      if (tc.isInclusive) {
+        lineTax = round2(taxableBase - taxableBase / (1 + r));
+        subtotal = round2(subtotal + (taxableBase - lineTax));
+      } else {
+        lineTax = round2(taxableBase * r);
+        subtotal = round2(subtotal + taxableBase);
+      }
+    } else {
+      subtotal = round2(subtotal + taxableBase);
+    }
+    totalTax = round2(totalTax + lineTax);
+    delete pi._tc;
+  }
+
+  const totalAmount = round2(Math.max(0, subtotal + totalTax));
   const paidSum = round2((dto.payments || []).reduce((s: number, p: any) => s + Number(p.amount || 0), 0));
   if (paidSum < totalAmount) {
     throw new Error(`Payment (${paidSum}) is less than order total (${totalAmount})`);
@@ -2611,7 +2655,7 @@ async function processSaleFirestore(snap: WorkspaceSnapshot, dto: any, user: Aut
       });
       rem = round2(rem - settle);
     }
-    const netRev = round2(Math.max(0, subtotal - discount));
+    const netRev = round2(Math.max(0, subtotal));
     lines.push({ id: crypto.randomUUID(), accountId: revAcc, debit: 0, credit: netRev, memo: 'Food & Beverage Sales' });
     if (totalTax > 0 && taxAcc) {
       lines.push({ id: crypto.randomUUID(), accountId: taxAcc, debit: 0, credit: round2(totalTax), memo: 'Output Tax Payable' });
@@ -2693,6 +2737,16 @@ function formatSaleDto(s: any, snap: WorkspaceSnapshot) {
       cogs_amount: Number(it.cogsAmount || 0),
       modifiers_json: JSON.stringify(it.modifiers || []),
       kitchen_notes: it.kitchenNotes || null,
+      category_name: it.categoryName || null,
+      discount_type: it.discountType || null,
+      discount_label: it.discountLabel || null,
+      discount_pct: Number(it.discountPct || 0),
+      discount_id_number: it.discountIdNumber || null,
+      discount_amount: Number(it.discountAmount || 0),
+      net_line_total:
+        it.netLineTotal !== undefined && it.netLineTotal !== null
+          ? Number(it.netLineTotal)
+          : Number(it.lineTotal),
     })),
     payments: (s.payments || []).map((p: any) => ({
       id: p.id,
@@ -3782,7 +3836,7 @@ export async function firestoreApiRequest<T = any>(rawPath: string, options: Req
   }
 
   if (pathname === '/pos/sales' && method === 'GET') {
-    assertPerm(user, PERMISSIONS.POS_SELL);
+    assertAnyPerm(user, PERMISSIONS.POS_SELL, PERMISSIONS.KDS_MANAGE, PERMISSIONS.POS_REFUND);
     const locFilter = qs.get('locationId') ? toDocId(qs.get('locationId')!, uid) : '';
     const rows = snap.sales
       .filter((s) => !locFilter || s.locationId === locFilter)
@@ -3808,15 +3862,100 @@ export async function firestoreApiRequest<T = any>(rawPath: string, options: Req
   }
 
   if (pathname.startsWith('/pos/sales/') && pathname.endsWith('/refund') && method === 'POST') {
-    assertPerm(user, PERMISSIONS.POS_REFUND);
+    assertAnyPerm(user, PERMISSIONS.POS_REFUND, PERMISSIONS.POS_SELL, PERMISSIONS.KDS_MANAGE);
     const saleId = pathname.split('/')[3];
     const saleDocId = toDocId(saleId, uid);
     const sale = snap.sales.find((s) => s.id === saleDocId);
     if (!sale) throw new Error('Sale not found');
     if (sale.status === 'REFUNDED') throw new Error('Sale already refunded');
 
-    const reason = String(body?.reason || 'Manager authorized refund');
-    const nextNotes = `${sale.notes || ''} [REFUNDED: ${reason}]`.trim();
+    const needsSupervisorPin = requiresRefundSupervisorPin(user);
+    let approvedBy = {
+      id: user.id,
+      fullName: user.fullName,
+      roleCode: user.roleCode,
+      roleName: user.roleName,
+    };
+
+    if (needsSupervisorPin) {
+      const pin = String(body?.authorizerPin || '').trim();
+      const authorizerId = String(body?.authorizerId || '').trim();
+      if (!/^\d{4,6}$/.test(pin)) {
+        throw new Error('Manager, Supervisor, Owner, or System Admin 4–6 digit Shift PIN is required to confirm refund.');
+      }
+
+      const eligibleAuthorizers = snap.erpUsers.filter(
+        (u) => u.isActive && isRefundAuthorizerRole(u.roleCode, u.roleName),
+      );
+
+      if (authorizerId) {
+        const target = eligibleAuthorizers.find(
+          (u) => toLogicalId(u.id, uid) === authorizerId || u.id === authorizerId,
+        );
+        if (!target) {
+          throw new Error('Selected authorizer must be an active Manager, Supervisor, Owner, or System Admin.');
+        }
+        const lockRemaining = getLockRemainingMs(target);
+        if (lockRemaining > 0) {
+          throw new Error(
+            `${target.fullName} is locked for ${formatLockDuration(lockRemaining)} due to failed PIN attempts.`,
+          );
+        }
+        if (!target.shiftPinHash) {
+          throw new Error(
+            `No Shift PIN configured for ${target.fullName}. Set a Shift PIN in Settings & Devices -> User Control.`,
+          );
+        }
+        if (!(await verifyShiftPin(target.id, pin, target.shiftPinHash))) {
+          await recordFailureAndThrow(
+            target,
+            'REFUND_PIN_FAILED',
+            'Invalid Manager, Supervisor, Owner, or System Admin Shift PIN.',
+          );
+        }
+        await resetFailuresIfNeeded(target);
+        approvedBy = {
+          id: toLogicalId(target.id, uid),
+          fullName: target.fullName,
+          roleCode: target.roleCode,
+          roleName: target.roleName,
+        };
+      } else {
+        const withPin = eligibleAuthorizers.filter((u) => Boolean(u.shiftPinHash));
+        if (withPin.length === 0) {
+          throw new Error(
+            'No Manager, Supervisor, Owner, or System Admin has a Shift PIN configured. Set a Shift PIN in User Control first.',
+          );
+        }
+        const unlocked = withPin.filter((u) => getLockRemainingMs(u) === 0);
+        if (unlocked.length === 0) {
+          throw new Error('All eligible Manager/Supervisor/Owner/Admin accounts are temporarily locked. Try again later.');
+        }
+        let matched: any = null;
+        for (const cand of unlocked) {
+          if (await verifyShiftPin(cand.id, pin, cand.shiftPinHash)) {
+            matched = cand;
+            break;
+          }
+        }
+        if (!matched) {
+          throw new Error('Invalid Manager, Supervisor, Owner, or System Admin Shift PIN.');
+        }
+        await resetFailuresIfNeeded(matched);
+        approvedBy = {
+          id: toLogicalId(matched.id, uid),
+          fullName: matched.fullName,
+          roleCode: matched.roleCode,
+          roleName: matched.roleName,
+        };
+      }
+    }
+
+    const reason = String(body?.reason || 'Manager authorized refund').trim() || 'Manager authorized refund';
+    const approvalMeta = needsSupervisorPin
+      ? ` | Approved by: ${approvedBy.fullName} (${approvedBy.roleName})`
+      : ` | Authorized by: ${approvedBy.fullName}`;
+    const nextNotes = `${sale.notes || ''} [REFUNDED: ${reason}${approvalMeta}]`.trim().slice(0, 500);
 
     const batch = writeBatch(db);
     batch.update(doc(db, 'sales', saleDocId), {
@@ -3855,7 +3994,15 @@ export async function firestoreApiRequest<T = any>(rawPath: string, options: Req
       handleFirestoreError(err, OperationType.UPDATE, `sales/${saleDocId}`);
     }
 
-    await addAuditLog(uid, user.id, user.fullName, 'REFUND_SALE', 'Sale', saleId, { receiptNumber: sale.receiptNumber, reason });
+    await addAuditLog(uid, user.id, user.fullName, 'REFUND_SALE', 'Sale', saleId, {
+      receiptNumber: sale.receiptNumber,
+      reason,
+      requestedBy: user.fullName,
+      requestedByRole: user.roleName,
+      authorizedBy: approvedBy.fullName,
+      authorizedByRole: approvedBy.roleName,
+      pinVerified: needsSupervisorPin,
+    });
     invalidateWorkspaceCache();
     return { ...formatSaleDto({ ...sale, status: 'REFUNDED', kdsStatus: 'CANCELLED', notes: nextNotes }, snap) } as T;
   }

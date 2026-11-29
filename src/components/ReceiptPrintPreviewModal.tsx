@@ -42,6 +42,7 @@ import {
   buildDigitalReceiptUrl,
 } from '../lib/digitalReceipt.ts';
 import { apiFetch, formatPHP } from '../lib/api.ts';
+import { computeReceiptComputationSummary, getDiscountPresetMeta } from '../lib/posDiscount.ts';
 import { PublicDigitalReceiptView } from './PublicDigitalReceiptView.tsx';
 
 export interface SelectablePrinterOption extends TerminalPrinterMapping {
@@ -111,8 +112,6 @@ export const ReceiptPrintPreviewModal: React.FC<ReceiptPrintPreviewModalProps> =
   onPrinterChanged,
   onPrintSuccess,
 }) => {
-  if (!isOpen || !saleData) return null;
-
   // Terminal default printer
   const savedDefault = useMemo(() => getSavedTerminalPrinterConfig(), []);
 
@@ -170,23 +169,26 @@ export const ReceiptPrintPreviewModal: React.FC<ReceiptPrintPreviewModalProps> =
 
   // Extract location and metadata
   const location = useMemo(() => {
+    if (!saleData) return null;
     const locId = saleData.location_id || currentLocationId;
     return locations.find((l) => l.id === locId) || null;
   }, [saleData, currentLocationId, locations]);
 
   // Build customer digital receipt data
-  const digitalReceipt = useMemo<DigitalReceiptData>(() => {
+  const digitalReceipt = useMemo<DigitalReceiptData | null>(() => {
+    if (!saleData) return null;
     return extractDigitalReceiptFromSale(saleData, location);
   }, [saleData, location]);
 
   const digitalReceiptUrl = useMemo<string>(() => {
+    if (!digitalReceipt) return '';
     return buildDigitalReceiptUrl(digitalReceipt);
   }, [digitalReceipt]);
 
   // Generate QR Code data URL
   useEffect(() => {
     let active = true;
-    if (digitalReceiptUrl) {
+    if (isOpen && digitalReceiptUrl) {
       QRCode.toDataURL(digitalReceiptUrl, {
         width: 220,
         margin: 1,
@@ -198,14 +200,17 @@ export const ReceiptPrintPreviewModal: React.FC<ReceiptPrintPreviewModalProps> =
         .catch(() => {
           if (active) setQrDataUrl('');
         });
+    } else {
+      setQrDataUrl('');
     }
     return () => {
       active = false;
     };
-  }, [digitalReceiptUrl]);
+  }, [isOpen, digitalReceiptUrl]);
 
   // Load and populate available printers
   useEffect(() => {
+    if (!isOpen) return;
     let mounted = true;
     async function fetchPrinters() {
       setLoadingPrinters(true);
@@ -379,12 +384,14 @@ export const ReceiptPrintPreviewModal: React.FC<ReceiptPrintPreviewModalProps> =
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [isOpen]);
 
   // Currently active printer object
   const activePrinter = useMemo<SelectablePrinterOption | null>(() => {
     return availablePrinters.find((p) => p.id === selectedPrinterId) || null;
   }, [availablePrinters, selectedPrinterId]);
+
+  if (!isOpen || !saleData) return null;
 
   // Sync paper width when switching printer
   const handleSelectPrinter = (printer: SelectablePrinterOption) => {
@@ -491,11 +498,13 @@ export const ReceiptPrintPreviewModal: React.FC<ReceiptPrintPreviewModalProps> =
 
   // Build receipt payload
   const buildReceiptPayload = (): ThermalReceiptPayload => {
+    const comp = computeReceiptComputationSummary(saleData);
     return {
       businessName: 'MAXIMUS BARBECUE',
       locationName: saleData.location_name || location?.name || 'POS Food Truck & Grill',
       locationAddress: saleData.location_address || location?.address || '',
       receiptNumber: String(saleData.receipt_number || 'RECEIPT'),
+      status: saleData.status || 'COMPLETED',
       soldAt: saleData.sold_at || new Date().toISOString(),
       cashierName: saleData.cashier_name || 'Counter Staff',
       customerName: saleData.customer_name || null,
@@ -506,17 +515,42 @@ export const ReceiptPrintPreviewModal: React.FC<ReceiptPrintPreviewModalProps> =
         const lineTotal = Number(it.line_total ?? it.lineTotal ?? 0);
         const vName = it.variant_name ?? it.variantName;
         const baseName = String(it.product_name ?? it.productName ?? 'Item');
+        const preset = getDiscountPresetMeta(it.discount_type ?? it.discountType);
+        const discAmt = Number(it.discount_amount ?? it.discountAmount ?? 0);
+        const discLabel = String(it.discount_label ?? it.discountLabel ?? preset?.label ?? '').trim();
+        const discId = String(it.discount_id_number ?? it.discountIdNumber ?? '').trim();
+        const netLine =
+          it.net_line_total !== undefined && it.net_line_total !== null
+            ? Number(it.net_line_total)
+            : it.netLineTotal !== undefined && it.netLineTotal !== null
+              ? Number(it.netLineTotal)
+              : Math.max(0, lineTotal - discAmt);
         return {
           name: vName && vName !== 'Standard' ? `${baseName} (${vName})` : baseName,
           qty,
           price: qty > 0 ? lineTotal / qty : lineTotal,
           lineTotal,
+          ...(discAmt > 0
+            ? {
+                discountLabel: discLabel || 'Discount',
+                discountIdNumber: discId || undefined,
+                discountAmount: discAmt,
+                netLineTotal: netLine,
+              }
+            : {}),
         };
       }),
-      subtotal: Number(saleData.subtotal ?? saleData.total_amount ?? 0),
-      taxAmount: Number(saleData.tax_amount ?? 0),
-      discountAmount: Number(saleData.discount_amount ?? 0),
-      totalAmount: Number(saleData.total_amount ?? 0),
+      grossSales: comp.grossSales,
+      discountBreakdowns: comp.breakdowns.map((b) => ({
+        discountLabel: b.discountLabel,
+        discountIdNumber: b.discountIdNumber || undefined,
+        baseAmount: b.baseAmount,
+        discountAmount: b.discountAmount,
+      })),
+      subtotal: comp.vatableSales,
+      taxAmount: comp.vatAmount,
+      discountAmount: comp.totalDiscount,
+      totalAmount: comp.totalDue,
       payments: (saleData.payments || []).map((p: any) => ({
         method: String(p.method || 'CASH'),
         amount: Number(p.amount || 0),
@@ -673,17 +707,13 @@ export const ReceiptPrintPreviewModal: React.FC<ReceiptPrintPreviewModalProps> =
   const cashierName = saleData.cashier_name || 'Counter Cashier';
   const orderChannel = saleData.channel || 'WALK_IN';
   const buzzerNo = saleData.buzzer_number;
+  const isRefunded = String(saleData.status || '').toUpperCase() === 'REFUNDED';
 
-  const totalDue = Number(saleData.total_amount || 0);
-  const discountAmt = Number(saleData.discount_amount || 0);
-  const vatAmt =
-    saleData.tax_amount !== undefined && saleData.tax_amount !== null
-      ? Number(saleData.tax_amount)
-      : Math.round((totalDue - totalDue / 1.12) * 100) / 100;
-  const vatableSales =
-    saleData.subtotal !== undefined && saleData.subtotal !== null
-      ? Number(saleData.subtotal)
-      : Math.round((totalDue + discountAmt - vatAmt) * 100) / 100;
+  const comp = computeReceiptComputationSummary(saleData);
+  const totalDue = comp.totalDue;
+  const discountAmt = comp.totalDiscount;
+  const vatAmt = comp.vatAmount;
+  const vatableSales = comp.vatableSales;
 
   const payments = Array.isArray(saleData.payments) ? saleData.payments : [];
   const totalPaid = payments.reduce((sum: number, p: any) => sum + Number(p.amount || 0), 0);
@@ -709,6 +739,11 @@ export const ReceiptPrintPreviewModal: React.FC<ReceiptPrintPreviewModalProps> =
                 <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-mono font-semibold bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
                   {receiptNumber}
                 </span>
+                {isRefunded && (
+                  <span className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider bg-red-100 dark:bg-red-950/60 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800">
+                    REFUNDED
+                  </span>
+                )}
                 {saleData.offline && (
                   <span className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-100 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
                     Offline Queued
@@ -1038,8 +1073,24 @@ export const ReceiptPrintPreviewModal: React.FC<ReceiptPrintPreviewModalProps> =
                 style={{
                   width: paperWidthMm === 58 ? '260px' : '340px',
                 }}
-                className="bg-[#FCFCFA] text-[#111827] shadow-xl border border-stone-200 rounded-sm font-mono text-[11px] sm:text-xs leading-relaxed select-text p-4 pb-6 transition-all duration-200 relative print:w-full print:shadow-none print:border-0"
+                className="bg-[#FCFCFA] text-[#111827] shadow-xl border border-stone-200 rounded-sm font-mono text-[11px] sm:text-xs leading-relaxed select-text p-4 pb-6 transition-all duration-200 relative overflow-hidden print:w-full print:shadow-none print:border-0"
               >
+                {isRefunded && (
+                  <div
+                    aria-label="REFUNDED watermark"
+                    className="pointer-events-none select-none absolute inset-0 z-10 flex flex-col items-center justify-center gap-24 overflow-hidden"
+                  >
+                    {[0, 1].map((idx) => (
+                      <div
+                        key={idx}
+                        className="-rotate-[24deg] border-4 border-red-600/35 px-4 py-1 text-2xl sm:text-3xl font-black tracking-[0.22em] text-red-600/30 uppercase print:border-red-600/45 print:text-red-600/35"
+                      >
+                        REFUNDED
+                      </div>
+                    ))}
+                  </div>
+                )}
+
                 {/* Serrated Top Edge / Feed Guide */}
                 <div className="text-center text-stone-400 text-[9px] mb-2 select-none border-b border-dashed border-stone-300 pb-1">
                   ··· ESC/POS FEED TOP ···
@@ -1059,6 +1110,12 @@ export const ReceiptPrintPreviewModal: React.FC<ReceiptPrintPreviewModalProps> =
                   <p className="text-[11px] font-semibold text-stone-700">{locationName}</p>
                   {locationAddress && <p className="text-[10px] text-stone-500">{locationAddress}</p>}
                 </div>
+
+                {isRefunded && (
+                  <div className="my-1.5 border-y-2 border-dashed border-red-600/70 py-1 text-center text-[11px] font-extrabold tracking-widest text-red-700 uppercase">
+                    *** REFUNDED RECEIPT ***
+                  </div>
+                )}
 
                 <div className="text-stone-400 text-center select-none overflow-hidden text-[10px] my-1">
                   {divider}
@@ -1101,7 +1158,7 @@ export const ReceiptPrintPreviewModal: React.FC<ReceiptPrintPreviewModalProps> =
                 </div>
 
                 {/* Line Items Table */}
-                <div className="space-y-1 text-[11px]">
+                <div className="space-y-1.5 text-[11px]">
                   {(saleData.items || []).map((it: any, idx: number) => {
                     const qty = Number(it.quantity || 1);
                     const lineTotal = Number(it.line_total ?? it.lineTotal ?? 0);
@@ -1109,6 +1166,16 @@ export const ReceiptPrintPreviewModal: React.FC<ReceiptPrintPreviewModalProps> =
                     const vName = it.variant_name ?? it.variantName;
                     const baseName = String(it.product_name ?? it.productName ?? 'Item');
                     const itemName = vName && vName !== 'Standard' ? `${baseName} (${vName})` : baseName;
+                    const preset = getDiscountPresetMeta(it.discount_type ?? it.discountType);
+                    const itemDiscAmt = Number(it.discount_amount ?? it.discountAmount ?? 0);
+                    const itemDiscLabel = String(it.discount_label ?? it.discountLabel ?? preset?.label ?? '').trim();
+                    const itemDiscId = String(it.discount_id_number ?? it.discountIdNumber ?? '').trim();
+                    const itemNet =
+                      it.net_line_total !== undefined && it.net_line_total !== null
+                        ? Number(it.net_line_total)
+                        : it.netLineTotal !== undefined && it.netLineTotal !== null
+                          ? Number(it.netLineTotal)
+                          : Math.max(0, lineTotal - itemDiscAmt);
 
                     return (
                       <div key={idx} className="space-y-0.5">
@@ -1119,10 +1186,51 @@ export const ReceiptPrintPreviewModal: React.FC<ReceiptPrintPreviewModalProps> =
                           </span>
                           <span className="font-bold text-stone-900">{formatPHP(lineTotal)}</span>
                         </div>
+                        {itemDiscAmt > 0 && (
+                          <>
+                            <div className="flex justify-between gap-2 text-[9.5px] text-emerald-800 pl-2">
+                              <span className="break-words">
+                                Less {itemDiscLabel || 'Discount'}
+                                {itemDiscId ? ` [ID: ${itemDiscId}]` : ''}
+                              </span>
+                              <span className="shrink-0 font-semibold">-{formatPHP(itemDiscAmt)}</span>
+                            </div>
+                            <div className="flex justify-between text-[9.5px] text-stone-700 pl-2 font-semibold">
+                              <span>Net Item Amount</span>
+                              <span>{formatPHP(itemNet)}</span>
+                            </div>
+                          </>
+                        )}
                       </div>
                     );
                   })}
                 </div>
+
+                {/* Discount & ID Breakdown Section */}
+                {discountAmt > 0 && comp.breakdowns.length > 0 && (
+                  <>
+                    <div className="text-stone-400 text-center select-none overflow-hidden text-[10px] my-1">
+                      {divider}
+                    </div>
+                    <div className="space-y-1 text-[10px]">
+                      <div className="font-bold text-stone-800 uppercase tracking-wide">
+                        Discount &amp; ID Breakdown
+                      </div>
+                      {comp.breakdowns.map((b, idx) => (
+                        <div key={idx} className="space-y-0.5 border-l-2 border-stone-300 pl-1.5">
+                          <div className="flex justify-between gap-1 font-semibold text-stone-800">
+                            <span>{b.discountLabel}</span>
+                            <span className="shrink-0">-{formatPHP(b.discountAmount)}</span>
+                          </div>
+                          <div className="flex justify-between gap-1 text-[9.5px] text-stone-600">
+                            <span>{b.discountIdNumber ? `ID No: ${b.discountIdNumber}` : 'ID: Not Recorded'}</span>
+                            {b.baseAmount > 0 && <span className="shrink-0">Base: {formatPHP(b.baseAmount)}</span>}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </>
+                )}
 
                 <div className="text-stone-400 text-center select-none overflow-hidden text-[10px] my-1">
                   {divider}
@@ -1130,16 +1238,26 @@ export const ReceiptPrintPreviewModal: React.FC<ReceiptPrintPreviewModalProps> =
 
                 {/* Financial Summary */}
                 <div className="space-y-0.5 text-[10.5px]">
+                  {discountAmt > 0 && (
+                    <>
+                      <div className="flex justify-between">
+                        <span className="text-stone-600">GROSS SALES:</span>
+                        <span>{formatPHP(comp.grossSales)}</span>
+                      </div>
+                      <div className="flex justify-between font-semibold text-emerald-800">
+                        <span>TOTAL DISCOUNT:</span>
+                        <span>-{formatPHP(discountAmt)}</span>
+                      </div>
+                      <div className="flex justify-between font-semibold text-stone-800">
+                        <span>NET SALES:</span>
+                        <span>{formatPHP(comp.netSales)}</span>
+                      </div>
+                    </>
+                  )}
                   <div className="flex justify-between">
-                    <span className="text-stone-600">SUBTOTAL:</span>
+                    <span className="text-stone-600">VATABLE SALES:</span>
                     <span>{formatPHP(vatableSales)}</span>
                   </div>
-                  {discountAmt > 0 && (
-                    <div className="flex justify-between text-stone-600">
-                      <span>DISCOUNT:</span>
-                      <span>-{formatPHP(discountAmt)}</span>
-                    </div>
-                  )}
                   <div className="flex justify-between">
                     <span className="text-stone-600">VAT (12%):</span>
                     <span>{formatPHP(vatAmt)}</span>

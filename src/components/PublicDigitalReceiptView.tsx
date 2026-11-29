@@ -16,6 +16,7 @@ import {
   DigitalReceiptData,
   formatPaymentMethodLabel,
 } from '../lib/digitalReceipt.ts';
+import { computeReceiptComputationSummary } from '../lib/posDiscount.ts';
 import { ThemeToggle } from './ThemeToggle.tsx';
 
 interface Props {
@@ -78,30 +79,48 @@ export function PublicDigitalReceiptView({
       })
     : new Date().toLocaleString('en-PH');
 
+  const comp = computeReceiptComputationSummary(receipt);
   const totalPaid = receipt.payments.reduce((sum, p) => sum + Number(p.amount || 0), 0);
-  const changeDue = Math.max(0, Math.round((totalPaid - receipt.totalAmount) * 100) / 100);
+  const changeDue = Math.max(0, Math.round((totalPaid - comp.totalDue) * 100) / 100);
 
   const buildPlainTextSummary = () => {
     const lines = [
       'MAXIMUS BARBECUE',
+      receipt.status === 'REFUNDED' ? '*** REFUNDED RECEIPT ***' : '',
       receipt.locationName,
       receipt.locationAddress || '',
       `Receipt #: ${receipt.receiptNumber}`,
       `Date: ${formattedDate}`,
       `Channel: ${receipt.channel.replace('_', ' ')}`,
       '----------------------------------------',
-      ...receipt.items.map(
-        (it) =>
-          `${it.quantity}x ${it.productName}${it.variantName && it.variantName !== 'Standard' ? ` (${it.variantName})` : ''} — ${formatPHP(it.lineTotal)}`,
-      ),
+      ...receipt.items.flatMap((it) => {
+        const base = `${it.quantity}x ${it.productName}${it.variantName && it.variantName !== 'Standard' ? ` (${it.variantName})` : ''} — ${formatPHP(it.lineTotal)}`;
+        if (it.discountAmount && it.discountAmount > 0) {
+          return [
+            base,
+            `  Less ${it.discountLabel || 'Discount'}${it.discountIdNumber ? ` [ID: ${it.discountIdNumber}]` : ''}: -${formatPHP(it.discountAmount)} -> Net ${formatPHP(it.netLineTotal ?? it.lineTotal - it.discountAmount)}`,
+          ];
+        }
+        return [base];
+      }),
       ...(receipt.truncatedItemsCount
         ? [`+ ${receipt.truncatedItemsCount} additional item(s)`]
         : []),
       '----------------------------------------',
-      ...(receipt.discountAmount > 0 ? [`Discount: -${formatPHP(receipt.discountAmount)}`] : []),
-      `VATable Sales: ${formatPHP(receipt.subtotal)}`,
-      `VAT (12%): ${formatPHP(receipt.taxAmount)}`,
-      `TOTAL PAID: ${formatPHP(receipt.totalAmount)}`,
+      ...(comp.totalDiscount > 0
+        ? [
+            `Gross Sales: ${formatPHP(comp.grossSales)}`,
+            ...comp.breakdowns.map(
+              (b) =>
+                `${b.discountLabel}${b.discountIdNumber ? ` (ID: ${b.discountIdNumber})` : ''}: -${formatPHP(b.discountAmount)}`,
+            ),
+            `Total Discount: -${formatPHP(comp.totalDiscount)}`,
+            `Net Sales: ${formatPHP(comp.netSales)}`,
+          ]
+        : []),
+      `VATable Sales: ${formatPHP(comp.vatableSales)}`,
+      `VAT (12%): ${formatPHP(comp.vatAmount)}`,
+      `TOTAL PAID: ${formatPHP(comp.totalDue)}`,
       ...receipt.payments.map(
         (p) =>
           `Paid via ${formatPaymentMethodLabel(p.method)}${p.referenceNo ? ` (${p.referenceNo})` : ''}: ${formatPHP(p.amount)}`,
@@ -151,7 +170,22 @@ export function PublicDigitalReceiptView({
           <ThemeToggle variant="header" />
         </div>
 
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5 print:border-0 print:p-2">
+        <div className="relative overflow-hidden rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5 print:border-0 print:p-2">
+          {receipt.status === 'REFUNDED' && (
+            <div
+              aria-label="REFUNDED watermark"
+              className="pointer-events-none select-none absolute inset-0 z-10 flex flex-col items-center justify-center gap-28 overflow-hidden"
+            >
+              {[0, 1].map((idx) => (
+                <div
+                  key={idx}
+                  className="-rotate-[24deg] border-4 border-red-600/30 dark:border-red-400/30 px-6 py-1.5 text-3xl sm:text-4xl font-black tracking-[0.22em] text-red-600/25 dark:text-red-400/25 uppercase"
+                >
+                  REFUNDED
+                </div>
+              ))}
+            </div>
+          )}
           {/* Merchant Header */}
           <div className="text-center border-b border-dashed border-slate-300 dark:border-slate-700 pb-4 space-y-1.5">
             <img
@@ -198,19 +232,32 @@ export function PublicDigitalReceiptView({
             </div>
             <div className="divide-y divide-slate-100 dark:divide-slate-800">
               {receipt.items.map((it, idx) => (
-                <div key={idx} className="py-2 flex items-start justify-between gap-3 text-xs">
-                  <div className="min-w-0">
-                    <p className="font-medium text-slate-900 dark:text-slate-50">
-                      <span className="font-mono font-semibold mr-1.5">{it.quantity}x</span>
-                      {it.productName}
-                    </p>
-                    {it.variantName && it.variantName !== 'Standard' && (
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400 pl-6">{it.variantName}</p>
-                    )}
+                <div key={idx} className="py-2 space-y-1 text-xs">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="font-medium text-slate-900 dark:text-slate-50">
+                        <span className="font-mono font-semibold mr-1.5">{it.quantity}x</span>
+                        {it.productName}
+                      </p>
+                      {it.variantName && it.variantName !== 'Standard' && (
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 pl-6">{it.variantName}</p>
+                      )}
+                    </div>
+                    <span className="font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-50 shrink-0">
+                      {formatPHP(it.lineTotal)}
+                    </span>
                   </div>
-                  <span className="font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-50 shrink-0">
-                    {formatPHP(it.lineTotal)}
-                  </span>
+                  {it.discountAmount !== undefined && it.discountAmount > 0 && (
+                    <div className="pl-6 flex items-center justify-between gap-2 text-[11px] text-emerald-700 dark:text-emerald-300">
+                      <span className="truncate">
+                        {it.discountLabel || 'Discount'}
+                        {it.discountIdNumber ? ` · ID: ${it.discountIdNumber}` : ''}
+                      </span>
+                      <span className="font-mono tabular-nums shrink-0">
+                        -{formatPHP(it.discountAmount)} (Net {formatPHP(it.netLineTotal ?? it.lineTotal - it.discountAmount)})
+                      </span>
+                    </div>
+                  )}
                 </div>
               ))}
               {receipt.truncatedItemsCount && receipt.truncatedItemsCount > 0 && (
@@ -221,25 +268,58 @@ export function PublicDigitalReceiptView({
             </div>
           </div>
 
+          {/* Discount & ID Breakdown */}
+          {comp.totalDiscount > 0 && comp.breakdowns.length > 0 && (
+            <div className="rounded-lg border border-emerald-200/80 dark:border-emerald-800/70 bg-emerald-50/50 dark:bg-emerald-950/25 p-3 space-y-1.5 text-xs">
+              <p className="text-[11px] font-semibold uppercase tracking-wide text-emerald-800 dark:text-emerald-300">
+                Discount &amp; ID Verification Breakdown
+              </p>
+              {comp.breakdowns.map((b, idx) => (
+                <div key={idx} className="flex items-start justify-between gap-2 text-[11px] text-slate-700 dark:text-slate-200">
+                  <div className="min-w-0">
+                    <p className="font-medium">{b.discountLabel}</p>
+                    <p className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                      {b.discountIdNumber ? `ID No: ${b.discountIdNumber}` : 'ID: Not Recorded'}
+                      {b.baseAmount > 0 ? ` · Eligible Base: ${formatPHP(b.baseAmount)}` : ''}
+                    </p>
+                  </div>
+                  <span className="font-mono tabular-nums font-semibold text-emerald-700 dark:text-emerald-300 shrink-0">
+                    -{formatPHP(b.discountAmount)}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+
           {/* Totals & VAT */}
           <div className="border-t border-dashed border-slate-300 dark:border-slate-700 pt-3.5 space-y-2 text-xs">
-            {receipt.discountAmount > 0 && (
-              <div className="flex justify-between text-slate-600 dark:text-slate-300">
-                <span>Discount Applied</span>
-                <span className="font-mono tabular-nums">-{formatPHP(receipt.discountAmount)}</span>
-              </div>
+            {comp.totalDiscount > 0 && (
+              <>
+                <div className="flex justify-between text-slate-600 dark:text-slate-300">
+                  <span>Gross Sales (Items)</span>
+                  <span className="font-mono tabular-nums">{formatPHP(comp.grossSales)}</span>
+                </div>
+                <div className="flex justify-between text-emerald-700 dark:text-emerald-300 font-medium">
+                  <span>Total Discount</span>
+                  <span className="font-mono tabular-nums">-{formatPHP(comp.totalDiscount)}</span>
+                </div>
+                <div className="flex justify-between text-slate-700 dark:text-slate-200 font-medium">
+                  <span>Net Sales (VAT Incl.)</span>
+                  <span className="font-mono tabular-nums">{formatPHP(comp.netSales)}</span>
+                </div>
+              </>
             )}
             <div className="flex justify-between text-slate-600 dark:text-slate-300">
               <span>VATable Sales</span>
-              <span className="font-mono tabular-nums">{formatPHP(receipt.subtotal)}</span>
+              <span className="font-mono tabular-nums">{formatPHP(comp.vatableSales)}</span>
             </div>
             <div className="flex justify-between text-slate-600 dark:text-slate-300">
               <span>VAT (12%)</span>
-              <span className="font-mono tabular-nums">{formatPHP(receipt.taxAmount)}</span>
+              <span className="font-mono tabular-nums">{formatPHP(comp.vatAmount)}</span>
             </div>
             <div className="flex justify-between items-baseline pt-2 border-t border-slate-100 dark:border-slate-800/80 text-base font-bold text-slate-900 dark:text-slate-50">
               <span>Total Paid</span>
-              <span className="font-mono tabular-nums text-lg">{formatPHP(receipt.totalAmount)}</span>
+              <span className="font-mono tabular-nums text-lg">{formatPHP(comp.totalDue)}</span>
             </div>
           </div>
 

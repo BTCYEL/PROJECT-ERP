@@ -1,8 +1,20 @@
+import {
+  computeReceiptComputationSummary,
+  getDiscountPresetMeta,
+  ReceiptDiscountBreakdown,
+} from './posDiscount.ts';
+
 export interface DigitalReceiptItem {
   quantity: number;
   productName: string;
   variantName: string;
   lineTotal: number;
+  discountType?: string;
+  discountLabel?: string;
+  discountPct?: number;
+  discountIdNumber?: string;
+  discountAmount?: number;
+  netLineTotal?: number;
 }
 
 export interface DigitalReceiptPayment {
@@ -18,12 +30,15 @@ export interface DigitalReceiptData {
   soldAt: string;
   channel: string;
   status: 'COMPLETED' | 'REFUNDED' | 'OFFLINE_QUEUED';
+  grossSales?: number;
   subtotal: number;
   discountAmount: number;
   taxAmount: number;
   totalAmount: number;
   items: DigitalReceiptItem[];
   payments: DigitalReceiptPayment[];
+  discountBreakdowns?: ReceiptDiscountBreakdown[];
+  notes?: string;
   truncatedItemsCount?: number;
   offline?: boolean;
 }
@@ -76,32 +91,46 @@ function maskRefNo(raw: unknown): string | undefined {
 
 /**
  * Extracts a customer-safe DigitalReceiptData object from any POS sale / receipt object.
- * Strictly excludes internal COGS, cashier IDs, and customer PII.
+ * Preserves per-item discount details and discount ID numbers for official verification.
  */
 export function extractDigitalReceiptFromSale(
   sale: any,
   fallbackLocation?: { name?: string; address?: string } | null,
 ): DigitalReceiptData {
-  const totalAmount = round2(Math.max(0, Number(sale?.total_amount ?? sale?.totalAmount ?? 0)));
-  const discountAmount = round2(Math.max(0, Number(sale?.discount_amount ?? sale?.discountAmount ?? 0)));
-  const rawTax = sale?.tax_amount ?? sale?.taxAmount;
-  const taxAmount =
-    rawTax !== undefined && rawTax !== null && Number.isFinite(Number(rawTax))
-      ? round2(Math.max(0, Number(rawTax)))
-      : round2(totalAmount - totalAmount / 1.12);
-  const rawSub = sale?.subtotal;
-  const subtotal =
-    rawSub !== undefined && rawSub !== null && Number.isFinite(Number(rawSub))
-      ? round2(Math.max(0, Number(rawSub)))
-      : round2(Math.max(0, totalAmount + discountAmount - taxAmount));
+  const comp = computeReceiptComputationSummary(sale);
 
   const rawItems = Array.isArray(sale?.items) ? sale.items : [];
-  const items: DigitalReceiptItem[] = rawItems.slice(0, 50).map((it: any) => ({
-    quantity: Math.max(1, Number(it?.quantity || 1)),
-    productName: String(it?.product_name ?? it?.productName ?? 'Menu Item').trim().slice(0, 80),
-    variantName: String(it?.variant_name ?? it?.variantName ?? 'Standard').trim().slice(0, 40),
-    lineTotal: round2(Math.max(0, Number(it?.line_total ?? it?.lineTotal ?? 0))),
-  }));
+  const items: DigitalReceiptItem[] = rawItems.slice(0, 50).map((it: any) => {
+    const lineTotal = round2(Math.max(0, Number(it?.line_total ?? it?.lineTotal ?? 0)));
+    const rawType = String(it?.discount_type ?? it?.discountType ?? '').trim().toUpperCase();
+    const preset = getDiscountPresetMeta(rawType);
+    const discountPct = Number(it?.discount_pct ?? it?.discountPct ?? preset?.pct ?? 0);
+    const discountIdNumber = String(it?.discount_id_number ?? it?.discountIdNumber ?? '').trim().slice(0, 60);
+    const discountAmount = round2(Math.max(0, Number(it?.discount_amount ?? it?.discountAmount ?? 0)));
+    const discountLabel =
+      String(it?.discount_label ?? it?.discountLabel ?? '').trim() ||
+      preset?.label ||
+      (discountPct > 0 && rawType ? `${rawType} (${discountPct}%)` : undefined);
+    const netLineTotal =
+      it?.net_line_total !== undefined && it?.net_line_total !== null
+        ? round2(Math.max(0, Number(it.net_line_total)))
+        : it?.netLineTotal !== undefined && it?.netLineTotal !== null
+          ? round2(Math.max(0, Number(it.netLineTotal)))
+          : round2(Math.max(0, lineTotal - discountAmount));
+
+    return {
+      quantity: Math.max(1, Number(it?.quantity || 1)),
+      productName: String(it?.product_name ?? it?.productName ?? 'Menu Item').trim().slice(0, 80),
+      variantName: String(it?.variant_name ?? it?.variantName ?? 'Standard').trim().slice(0, 40),
+      lineTotal,
+      ...(rawType && rawType !== 'NONE' ? { discountType: rawType } : {}),
+      ...(discountLabel ? { discountLabel } : {}),
+      ...(discountPct > 0 ? { discountPct } : {}),
+      ...(discountIdNumber ? { discountIdNumber } : {}),
+      ...(discountAmount > 0 ? { discountAmount } : {}),
+      netLineTotal,
+    };
+  });
 
   const rawPayments = Array.isArray(sale?.payments) ? sale.payments : [];
   const payments: DigitalReceiptPayment[] =
@@ -111,7 +140,7 @@ export function extractDigitalReceiptFromSale(
           amount: round2(Math.max(0, Number(p?.amount || 0))),
           referenceNo: maskRefNo(p?.reference_no ?? p?.referenceNo),
         }))
-      : [{ method: 'CASH', amount: totalAmount }];
+      : [{ method: 'CASH', amount: comp.totalDue }];
 
   const isOffline = Boolean(sale?.offline);
   const rawStatus = String(sale?.status || 'COMPLETED').toUpperCase();
@@ -132,12 +161,15 @@ export function extractDigitalReceiptFromSale(
     soldAt: String(sale?.sold_at ?? sale?.soldAt ?? new Date().toISOString()).slice(0, 40),
     channel: String(sale?.channel || 'WALK_IN').trim().slice(0, 32),
     status,
-    subtotal,
-    discountAmount,
-    taxAmount,
-    totalAmount,
+    grossSales: comp.grossSales,
+    subtotal: comp.vatableSales,
+    discountAmount: comp.totalDiscount,
+    taxAmount: comp.vatAmount,
+    totalAmount: comp.totalDue,
     items,
     payments,
+    discountBreakdowns: comp.breakdowns,
+    notes: sale?.notes ? String(sale.notes).slice(0, 240) : undefined,
     offline: isOffline,
   };
 }
@@ -154,16 +186,29 @@ function serializeCompactToken(data: DigitalReceiptData, maxItems: number): stri
     t: data.soldAt.slice(0, 32),
     c: data.channel.slice(0, 24),
     st: data.status === 'REFUNDED' ? 'R' : data.status === 'OFFLINE_QUEUED' ? 'O' : 'C',
+    ...(data.grossSales !== undefined ? { gr: round2(data.grossSales) } : {}),
     sub: round2(data.subtotal),
     dis: round2(data.discountAmount),
     tax: round2(data.taxAmount),
     tot: round2(data.totalAmount),
-    i: includedItems.map((it) => [
-      Number(it.quantity),
-      it.productName.slice(0, 56),
-      it.variantName && it.variantName !== 'Standard' ? it.variantName.slice(0, 28) : '',
-      round2(it.lineTotal),
-    ]),
+    i: includedItems.map((it) => {
+      const base = [
+        Number(it.quantity),
+        it.productName.slice(0, 56),
+        it.variantName && it.variantName !== 'Standard' ? it.variantName.slice(0, 28) : '',
+        round2(it.lineTotal),
+      ];
+      if ((it.discountAmount && it.discountAmount > 0) || it.discountType) {
+        return [
+          ...base,
+          (it.discountType || '').slice(0, 16),
+          Number(it.discountPct || 0),
+          (it.discountIdNumber || '').slice(0, 32),
+          round2(it.discountAmount || 0),
+        ];
+      }
+      return base;
+    }),
     p: data.payments.slice(0, 6).map((pay) => [
       pay.method.slice(0, 20),
       round2(pay.amount),
@@ -183,11 +228,11 @@ function serializeCompactToken(data: DigitalReceiptData, maxItems: number): stri
  */
 export function encodeDigitalReceiptToken(data: DigitalReceiptData): string {
   let token = serializeCompactToken(data, data.items.length);
-  if (token.length <= 1250) return token;
+  if (token.length <= 1450) return token;
 
   for (const limit of [12, 8, 5, 3]) {
     token = serializeCompactToken(data, limit);
-    if (token.length <= 1250) return token;
+    if (token.length <= 1450) return token;
   }
   return token;
 }
@@ -229,12 +274,26 @@ export function decodeDigitalReceiptToken(token: string): DigitalReceiptData | n
     }
 
     const rawItems = Array.isArray(raw.i) ? raw.i.slice(0, 50) : [];
-    const items: DigitalReceiptItem[] = rawItems.map((entry: any) => ({
-      quantity: Math.max(1, Number(Array.isArray(entry) ? entry[0] : 1) || 1),
-      productName: String(Array.isArray(entry) ? entry[1] || 'Item' : 'Item').slice(0, 80),
-      variantName: String(Array.isArray(entry) && entry[2] ? entry[2] : 'Standard').slice(0, 40),
-      lineTotal: round2(Math.max(0, Number(Array.isArray(entry) ? entry[3] : 0) || 0)),
-    }));
+    const items: DigitalReceiptItem[] = rawItems.map((entry: any) => {
+      const lineTotal = round2(Math.max(0, Number(Array.isArray(entry) ? entry[3] : 0) || 0));
+      const discType = Array.isArray(entry) && entry[4] ? String(entry[4]).toUpperCase().slice(0, 16) : undefined;
+      const preset = getDiscountPresetMeta(discType);
+      const discPct = Array.isArray(entry) && entry[5] ? Number(entry[5]) : preset?.pct || 0;
+      const discId = Array.isArray(entry) && entry[6] ? String(entry[6]).slice(0, 40) : undefined;
+      const discAmt = Array.isArray(entry) && entry[7] ? round2(Math.max(0, Number(entry[7]) || 0)) : 0;
+      return {
+        quantity: Math.max(1, Number(Array.isArray(entry) ? entry[0] : 1) || 1),
+        productName: String(Array.isArray(entry) ? entry[1] || 'Item' : 'Item').slice(0, 80),
+        variantName: String(Array.isArray(entry) && entry[2] ? entry[2] : 'Standard').slice(0, 40),
+        lineTotal,
+        ...(discType ? { discountType: discType } : {}),
+        ...(preset?.label ? { discountLabel: preset.label } : discType && discPct ? { discountLabel: `${discType} (${discPct}%)` } : {}),
+        ...(discPct > 0 ? { discountPct: discPct } : {}),
+        ...(discId ? { discountIdNumber: discId } : {}),
+        ...(discAmt > 0 ? { discountAmount: discAmt } : {}),
+        netLineTotal: round2(Math.max(0, lineTotal - discAmt)),
+      };
+    });
 
     const rawPayments = Array.isArray(raw.p) ? raw.p.slice(0, 10) : [];
     const payments: DigitalReceiptPayment[] = rawPayments.map((entry: any) => ({
@@ -247,13 +306,15 @@ export function decodeDigitalReceiptToken(token: string): DigitalReceiptData | n
     const status: DigitalReceiptData['status'] =
       stCode === 'R' ? 'REFUNDED' : stCode === 'O' ? 'OFFLINE_QUEUED' : 'COMPLETED';
 
-    return {
+    const grossSales = Number.isFinite(Number(raw.gr)) ? round2(Number(raw.gr)) : undefined;
+    const baseData: DigitalReceiptData = {
       receiptNumber,
       locationName: String(raw.l || 'Maximus Barbecue').slice(0, 100),
       locationAddress: String(raw.a || '').slice(0, 160),
       soldAt: String(raw.t || '').slice(0, 40),
       channel: String(raw.c || 'WALK_IN').slice(0, 32),
       status,
+      grossSales,
       subtotal: round2(subtotal),
       discountAmount: round2(discountAmount),
       taxAmount: round2(taxAmount),
@@ -263,6 +324,10 @@ export function decodeDigitalReceiptToken(token: string): DigitalReceiptData | n
       truncatedItemsCount: Number(raw.tr || 0) > 0 ? Math.round(Number(raw.tr)) : undefined,
       offline: status === 'OFFLINE_QUEUED',
     };
+    const comp = computeReceiptComputationSummary(baseData);
+    baseData.grossSales = comp.grossSales;
+    baseData.discountBreakdowns = comp.breakdowns;
+    return baseData;
   } catch {
     return null;
   }

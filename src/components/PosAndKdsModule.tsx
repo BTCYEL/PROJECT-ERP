@@ -18,6 +18,9 @@ import {
   ExternalLink,
   Bluetooth,
   Download,
+  Percent,
+  Lock,
+  ShieldAlert,
 } from 'lucide-react';
 import QRCode from 'qrcode';
 import { apiFetch, downloadCsv, formatPHP } from '../lib/api.ts';
@@ -38,6 +41,15 @@ import { getOrCreateHardwareUuid } from '../lib/terminalAuth.ts';
 import { AuthUser, LocationRow, PERMISSIONS } from '../types/erp.ts';
 import { DailyHuddleBanner } from './DailyHuddleBanner.tsx';
 import { PublicDigitalReceiptView } from './PublicDigitalReceiptView.tsx';
+import {
+  POS_DISCOUNT_PRESETS,
+  PosItemDiscountType,
+  computeReceiptComputationSummary,
+  getDiscountPresetMeta,
+  isDiscountEligibleCategory,
+  round2,
+} from '../lib/posDiscount.ts';
+import { isRefundAuthorizerRole, requiresRefundSupervisorPin } from '../lib/refundAuth.ts';
 import { ReceiptPrintPreviewModal } from './ReceiptPrintPreviewModal.tsx';
 
 interface Props {
@@ -54,6 +66,8 @@ interface Props {
 interface CartLine {
   key: string;
   productId: string;
+  categoryId?: string;
+  categoryName: string;
   name: string;
   variantId?: string;
   variantName: string;
@@ -61,9 +75,13 @@ interface CartLine {
   quantity: number;
   modifiers: Array<{ id: string; name: string; priceDelta: number }>;
   kitchenNotes: string;
+  discountType: PosItemDiscountType;
+  discountIdNumber: string;
 }
 
 const OFFLINE_QUEUE_KEY = 'maximus_bbq_offline_pos_queue';
+
+type DiscountPresetId = 'NONE' | 'SENIOR' | 'PWD' | 'STUDENT' | 'CUSTOM';
 
 const isLocationKdsEnabled = (loc?: LocationRow | null): boolean => {
   if (!loc) return true;
@@ -149,7 +167,9 @@ export function PosAndKdsModule({
   const [cart, setCart] = useState<CartLine[]>([]);
   const [selectedCustomerId, setSelectedCustomerId] = useState('');
   const [channel, setChannel] = useState('WALK_IN');
-  const [discountAmount, setDiscountAmount] = useState(0);
+  const [discountPreset, setDiscountPreset] = useState<DiscountPresetId>('NONE');
+  const [customDiscountAmount, setCustomDiscountAmount] = useState(0);
+  const [discountIdRef, setDiscountIdRef] = useState('');
   const [orderNotes, setOrderNotes] = useState('');
 
   // Split payment lines
@@ -182,6 +202,15 @@ export function PosAndKdsModule({
   const [showHistory, setShowHistory] = useState(false);
   const [refundTarget, setRefundTarget] = useState<any>(null);
   const [refundReason, setRefundReason] = useState('');
+  const [refundPin, setRefundPin] = useState('');
+  const [refundAuthorizerId, setRefundAuthorizerId] = useState('');
+  const [refundAuthorizers, setRefundAuthorizers] = useState<
+    Array<{ id: string; full_name: string; role_code: string; role_name: string; has_pin: boolean; is_locked: boolean }>
+  >([]);
+  const [loadingAuthorizers, setLoadingAuthorizers] = useState(false);
+  const [refundSubmitting, setRefundSubmitting] = useState(false);
+  const [refundError, setRefundError] = useState('');
+  const [showKdsHistory, setShowKdsHistory] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; msg: string } | null>(null);
   const [mappedPrinter, setMappedPrinter] = useState<TerminalPrinterMapping | null>(() => getSavedTerminalPrinterConfig());
   const [thermalPrintState, setThermalPrintState] = useState<{ busy: boolean; msg?: string; err?: string } | null>(null);
@@ -238,7 +267,9 @@ export function PosAndKdsModule({
       );
     } else if (voidModal.type === 'order') {
       setCart([]);
-      setDiscountAmount(0);
+      setDiscountPreset('NONE');
+      setCustomDiscountAmount(0);
+      setDiscountIdRef('');
       setOrderNotes('');
     }
 
@@ -251,7 +282,13 @@ export function PosAndKdsModule({
   const [showKdsSettings, setShowKdsSettings] = useState(false);
   const [togglingKdsLocId, setTogglingKdsLocId] = useState<string | null>(null);
 
-  const canRefund = user.roleCode === 'SUPER_ADMIN' || user.roleCode === 'BUSINESS_OWNER' || user.permissions.includes(PERMISSIONS.POS_REFUND);
+  const needsSupervisorPin = requiresRefundSupervisorPin(user);
+  const canInitiateRefund =
+    user.roleCode === 'SUPER_ADMIN' ||
+    user.roleCode === 'BUSINESS_OWNER' ||
+    user.permissions.includes(PERMISSIONS.POS_REFUND) ||
+    user.permissions.includes(PERMISSIONS.POS_SELL) ||
+    user.permissions.includes(PERMISSIONS.KDS_MANAGE);
   const canManageFleet = user.roleCode === 'SUPER_ADMIN' || user.roleCode === 'BUSINESS_OWNER' || user.permissions.includes(PERMISSIONS.FLEET_MANAGE);
   const selectedLocationObj = useMemo(() => locations.find((l) => l.id === posLocationId) || null, [locations, posLocationId]);
   const selectedLocKdsEnabled = selectedLocationObj ? isLocationKdsEnabled(selectedLocationObj) : kdsSelectableLocations.length > 0;
@@ -302,8 +339,12 @@ export function PosAndKdsModule({
 
   const loadKdsOrders = async () => {
     try {
-      const data = await apiFetch(`/kds/orders${posLocationId ? `?locationId=${posLocationId}` : ''}`);
-      setKdsOrders(data || []);
+      const [ordersData, histData] = await Promise.all([
+        apiFetch(`/kds/orders${posLocationId ? `?locationId=${posLocationId}` : ''}`),
+        apiFetch(`/pos/sales${posLocationId ? `?locationId=${posLocationId}` : ''}`).catch(() => []),
+      ]);
+      setKdsOrders(ordersData || []);
+      if (Array.isArray(histData)) setSalesHistory(histData);
     } catch {
       // ignore if user lacks kds permission
     }
@@ -378,23 +419,44 @@ export function PosAndKdsModule({
     mods: Array<{ id: string; name: string; price_delta: number }>,
     kitchenNotes: string,
   ) => {
-    const modKey = mods.map((m) => m.id).sort().join(',');
-    const key = `${product.id}:${variant?.id || 'base'}:${modKey}:${kitchenNotes}`;
+    const baseKey = `${product.id}:${variant?.id || 'base'}:${mods.map((m) => m.id).sort().join(',')}:${kitchenNotes}`;
     const unitPrice =
       Number(product.base_price) +
       (variant ? Number(variant.price_delta) : 0) +
       mods.reduce((s, m) => s + Number(m.price_delta), 0);
+    const catName = product.category_name || categories.find((c) => c.id === product.category_id)?.name || '';
+    const eligible = isDiscountEligibleCategory(catName);
 
     setCart((prev) => {
-      const existing = prev.find((i) => i.key === key);
+      const activeNonNoneTypes = new Set(
+        prev.filter((l) => l.discountType !== 'NONE').map((l) => l.discountType),
+      );
+      const isSingleBulkPreset =
+        eligible &&
+        (discountPreset === 'SENIOR' || discountPreset === 'PWD' || discountPreset === 'STUDENT') &&
+        (activeNonNoneTypes.size === 0 || (activeNonNoneTypes.size === 1 && activeNonNoneTypes.has(discountPreset)));
+      const defaultDiscType: PosItemDiscountType = isSingleBulkPreset ? discountPreset : 'NONE';
+      const defaultIdRef = isSingleBulkPreset ? discountIdRef.trim() : '';
+
+      const existing = prev.find(
+        (i) =>
+          (i.key === baseKey || i.key.startsWith(`${baseKey}::`)) &&
+          i.discountType === defaultDiscType &&
+          i.discountIdNumber.trim() === defaultIdRef,
+      );
       if (existing) {
-        return prev.map((i) => (i.key === key ? { ...i, quantity: i.quantity + 1 } : i));
+        return prev.map((i) => (i.key === existing.key ? { ...i, quantity: i.quantity + 1 } : i));
       }
+      const uniqueKey = prev.some((i) => i.key === baseKey)
+        ? `${baseKey}::${crypto.randomUUID().slice(0, 6)}`
+        : baseKey;
       return [
         ...prev,
         {
-          key,
+          key: uniqueKey,
           productId: product.id,
+          categoryId: product.category_id,
+          categoryName: catName,
           name: product.name,
           variantId: variant?.id,
           variantName: variant?.name || 'Standard',
@@ -402,13 +464,225 @@ export function PosAndKdsModule({
           quantity: 1,
           modifiers: mods.map((m) => ({ id: m.id, name: m.name, priceDelta: Number(m.price_delta) })),
           kitchenNotes,
+          discountType: defaultDiscType,
+          discountIdNumber: defaultIdRef,
         },
       ];
     });
   };
 
-  const cartGross = useMemo(() => cart.reduce((s, i) => s + i.unitPrice * i.quantity, 0), [cart]);
-  const cartTotal = Math.max(0, cartGross - discountAmount);
+  const getCartLineCategoryName = (line: CartLine): string =>
+    line.categoryName ||
+    products.find((p) => p.id === line.productId)?.category_name ||
+    categories.find((c) => c.id === line.categoryId)?.name ||
+    '';
+
+  const splitCartLineUnit = (lineKey: string) => {
+    setCart((prev) => {
+      const target = prev.find((l) => l.key === lineKey);
+      if (!target || target.quantity <= 1) return prev;
+      const baseKey = target.key.split('::')[0];
+      const result: CartLine[] = [];
+      for (const l of prev) {
+        if (l.key === lineKey) {
+          result.push({ ...l, quantity: l.quantity - 1 });
+          result.push({
+            ...l,
+            key: `${baseKey}::${crypto.randomUUID().slice(0, 6)}`,
+            quantity: 1,
+            discountType: 'NONE',
+            discountIdNumber: '',
+          });
+        } else {
+          result.push(l);
+        }
+      }
+      return result;
+    });
+  };
+
+  const updateCartLineDiscount = (lineKey: string, discountType: PosItemDiscountType) => {
+    setCart((prev) =>
+      prev.map((l) => {
+        if (l.key !== lineKey) return l;
+        const existingSameType = prev.find(
+          (other) => other.key !== lineKey && other.discountType === discountType && other.discountIdNumber.trim(),
+        );
+        const nextId =
+          discountType === 'NONE'
+            ? ''
+            : l.discountType === discountType
+              ? l.discountIdNumber
+              : (discountPreset === discountType && discountIdRef.trim())
+                ? discountIdRef.trim()
+                : existingSameType?.discountIdNumber || '';
+        return { ...l, discountType, discountIdNumber: nextId };
+      }),
+    );
+    if (discountType !== 'NONE' && discountPreset === 'CUSTOM') {
+      setDiscountPreset('NONE');
+      setCustomDiscountAmount(0);
+    }
+  };
+
+  const updateCartLineIdNumber = (lineKey: string, discountIdNumber: string) => {
+    setCart((prev) => prev.map((l) => (l.key === lineKey ? { ...l, discountIdNumber } : l)));
+  };
+
+  const applyBulkDiscountPreset = (presetId: DiscountPresetId) => {
+    if (presetId === 'NONE') {
+      setDiscountPreset('NONE');
+      setCustomDiscountAmount(0);
+      setDiscountIdRef('');
+      setCart((prev) => prev.map((l) => ({ ...l, discountType: 'NONE', discountIdNumber: '' })));
+      return;
+    }
+    if (presetId === 'CUSTOM') {
+      setDiscountPreset((prev) => (prev === 'CUSTOM' ? 'NONE' : 'CUSTOM'));
+      setDiscountIdRef('');
+      setCart((prev) => prev.map((l) => ({ ...l, discountType: 'NONE', discountIdNumber: '' })));
+      return;
+    }
+    const nextPreset = discountPreset === presetId ? 'NONE' : presetId;
+    if (nextPreset === 'NONE') {
+      setDiscountPreset('NONE');
+      setDiscountIdRef('');
+      setCart((prev) => prev.map((l) => ({ ...l, discountType: 'NONE', discountIdNumber: '' })));
+      return;
+    }
+    setDiscountPreset(nextPreset);
+    setCustomDiscountAmount(0);
+    const idToUse = discountPreset === nextPreset ? discountIdRef : '';
+    if (discountPreset !== nextPreset) setDiscountIdRef('');
+    setCart((prev) =>
+      prev.map((l) => {
+        const eligible = isDiscountEligibleCategory(getCartLineCategoryName(l));
+        if (!eligible) return { ...l, discountType: 'NONE', discountIdNumber: '' };
+        return { ...l, discountType: nextPreset, discountIdNumber: idToUse };
+      }),
+    );
+  };
+
+  const cartGross = useMemo(() => round2(cart.reduce((s, i) => s + i.unitPrice * i.quantity, 0)), [cart]);
+  const eligibleCartGross = useMemo(
+    () =>
+      round2(
+        cart.reduce((s, item) => {
+          const catName = getCartLineCategoryName(item);
+          return isDiscountEligibleCategory(catName) ? s + item.unitPrice * item.quantity : s;
+        }, 0),
+      ),
+    [cart, products, categories],
+  );
+  const activeDiscountPreset = useMemo(
+    () => POS_DISCOUNT_PRESETS.find((d) => d.id === discountPreset) || null,
+    [discountPreset],
+  );
+
+  const cartComputation = useMemo(() => {
+    const breakdownMap = new Map<
+      string,
+      {
+        discountType: string;
+        discountLabel: string;
+        discountPct: number;
+        discountIdNumber: string;
+        baseAmount: number;
+        discountAmount: number;
+        itemCount: number;
+      }
+    >();
+    let itemDiscountTotal = 0;
+
+    const lineDetails = cart.map((item) => {
+      const catName = getCartLineCategoryName(item);
+      const eligible = isDiscountEligibleCategory(catName);
+      const lineGross = round2(item.unitPrice * item.quantity);
+      const preset = eligible ? getDiscountPresetMeta(item.discountType) : null;
+      const itemDisc = preset ? round2(lineGross * preset.rate) : 0;
+      const netLine = round2(Math.max(0, lineGross - itemDisc));
+      if (preset && itemDisc > 0) {
+        itemDiscountTotal = round2(itemDiscountTotal + itemDisc);
+        const trimmedId = item.discountIdNumber.trim();
+        const key = `${preset.id}|${trimmedId.toLowerCase()}`;
+        const existing = breakdownMap.get(key);
+        if (existing) {
+          existing.baseAmount = round2(existing.baseAmount + lineGross);
+          existing.discountAmount = round2(existing.discountAmount + itemDisc);
+          existing.itemCount += item.quantity;
+        } else {
+          breakdownMap.set(key, {
+            discountType: preset.id,
+            discountLabel: preset.label,
+            discountPct: preset.pct,
+            discountIdNumber: trimmedId,
+            baseAmount: lineGross,
+            discountAmount: itemDisc,
+            itemCount: item.quantity,
+          });
+        }
+      }
+      return { item, catName, eligible, lineGross, preset, itemDisc, netLine };
+    });
+
+    const hasItemDiscounts = breakdownMap.size > 0;
+    const customDisc =
+      !hasItemDiscounts && discountPreset === 'CUSTOM' && eligibleCartGross > 0
+        ? Math.min(eligibleCartGross, Math.max(0, round2(customDiscountAmount)))
+        : 0;
+    const totalDiscount = hasItemDiscounts ? itemDiscountTotal : customDisc;
+
+    // Distribute custom discount if active for accurate VAT calculation
+    const netLinesForTax = lineDetails.map((d) => d.netLine);
+    if (!hasItemDiscounts && customDisc > 0 && cartGross > 0) {
+      let rem = customDisc;
+      lineDetails.forEach((d, idx) => {
+        const share = idx === lineDetails.length - 1 ? rem : round2((d.lineGross / cartGross) * customDisc);
+        rem = round2(rem - share);
+        netLinesForTax[idx] = round2(Math.max(0, d.lineGross - share));
+      });
+    }
+
+    let vatableSales = 0;
+    let vatAmount = 0;
+    lineDetails.forEach((d, idx) => {
+      const prod = products.find((p) => p.id === d.item.productId);
+      const rate = Number(prod?.rate_percent ?? 12);
+      const isInc = prod?.is_inclusive !== 0;
+      const taxableBase = netLinesForTax[idx];
+      if (rate > 0) {
+        const r = rate / 100;
+        if (isInc) {
+          const t = round2(taxableBase - taxableBase / (1 + r));
+          vatAmount = round2(vatAmount + t);
+          vatableSales = round2(vatableSales + (taxableBase - t));
+        } else {
+          const t = round2(taxableBase * r);
+          vatAmount = round2(vatAmount + t);
+          vatableSales = round2(vatableSales + taxableBase);
+        }
+      } else {
+        vatableSales = round2(vatableSales + taxableBase);
+      }
+    });
+
+    const totalDue = round2(Math.max(0, vatableSales + vatAmount));
+    const missingIdLines = lineDetails.filter((d) => d.preset !== null && !d.item.discountIdNumber.trim());
+
+    return {
+      lineDetails,
+      breakdowns: Array.from(breakdownMap.values()),
+      hasItemDiscounts,
+      totalDiscount,
+      vatableSales,
+      vatAmount,
+      totalDue,
+      missingIdLines,
+    };
+  }, [cart, products, categories, discountPreset, customDiscountAmount, eligibleCartGross, cartGross]);
+
+  const discountAmount = cartComputation.totalDiscount;
+  const cartTotal = cartComputation.totalDue;
   const totalTendered = paymentRows.reduce((s, p) => s + (Number(p.amount) || 0), 0);
 
   const syncOfflineOrders = async () => {
@@ -432,6 +706,15 @@ export function PosAndKdsModule({
 
   const handleCheckout = async () => {
     if (!cart.length || !posLocationId) return;
+    if (cartComputation.missingIdLines.length > 0) {
+      const firstMissing = cartComputation.missingIdLines[0];
+      setFeedback({
+        type: 'err',
+        msg: `Please enter the ${firstMissing.preset?.idLabel || 'ID Number'} for "${firstMissing.item.name}" to prove identification.`,
+      });
+      return;
+    }
+
     setSubmitting(true);
     setFeedback(null);
 
@@ -441,10 +724,18 @@ export function PosAndKdsModule({
       referenceNo: p.referenceNo || undefined,
     }));
 
+    const discountNoteSummary =
+      cartComputation.breakdowns.length > 0
+        ? `[DISCOUNT: ${cartComputation.breakdowns
+            .map((b) => `${b.discountLabel}${b.discountIdNumber ? ` · ID: ${b.discountIdNumber}` : ''}`)
+            .join('; ')}]`
+        : discountAmount > 0 && discountPreset === 'CUSTOM'
+          ? `[DISCOUNT: Custom (${formatPHP(discountAmount)})]`
+          : '';
     const voidNotesSummary = voidHistory.length > 0
       ? `[VOIDS LOGGED: ${voidHistory.map((v) => `${v.type === 'item' ? `${v.quantity}x ${v.itemName}` : 'Entire Order'} (${v.reason})`).join('; ')}]`
       : '';
-    const combinedNotes = [orderNotes, voidNotesSummary].filter(Boolean).join(' ');
+    const combinedNotes = [orderNotes.trim(), discountNoteSummary, voidNotesSummary].filter(Boolean).join(' ').slice(0, 500);
 
     const payload = {
       clientTxnId: crypto.randomUUID(),
@@ -454,12 +745,18 @@ export function PosAndKdsModule({
       discountAmount,
       notes: combinedNotes,
       soldAt: new Date().toISOString(),
-      items: cart.map((c) => ({
-        productId: c.productId,
-        variantId: c.variantId,
-        quantity: c.quantity,
-        modifiers: c.modifiers,
-        kitchenNotes: c.kitchenNotes,
+      items: cartComputation.lineDetails.map((d) => ({
+        productId: d.item.productId,
+        variantId: d.item.variantId,
+        quantity: d.item.quantity,
+        modifiers: d.item.modifiers,
+        kitchenNotes: d.item.kitchenNotes,
+        ...(d.preset
+          ? {
+              discountType: d.preset.id,
+              discountIdNumber: d.item.discountIdNumber.trim(),
+            }
+          : {}),
       })),
       payments: effectivePayments,
     };
@@ -470,40 +767,32 @@ export function PosAndKdsModule({
         localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(next));
         setOfflineQueue(next);
         const activeLoc = locations.find((l) => l.id === posLocationId);
-        let offlineSub = 0;
-        let offlineTax = 0;
-        for (const c of cart) {
-          const prod = products.find((p) => p.id === c.productId);
-          const lineGross = c.unitPrice * c.quantity;
-          const rate = Number(prod?.rate_percent ?? 12);
-          const isInc = prod?.is_inclusive !== 0;
-          if (rate > 0) {
-            const r = rate / 100;
-            if (isInc) {
-              const t = Math.round((lineGross - lineGross / (1 + r)) * 100) / 100;
-              offlineTax += t;
-              offlineSub += Math.round((lineGross - t) * 100) / 100;
-            } else {
-              const t = Math.round(lineGross * r * 100) / 100;
-              offlineTax += t;
-              offlineSub += lineGross;
-            }
-          } else {
-            offlineSub += lineGross;
-          }
-        }
         setReceiptModal({
           receipt_number: `OFFLINE-${payload.clientTxnId.slice(0, 6).toUpperCase()}`,
           location_id: posLocationId,
           location_name: activeLoc?.name || 'Food Truck',
           location_address: activeLoc?.address || '',
           sold_at: payload.soldAt,
-          subtotal: Math.round(offlineSub * 100) / 100,
+          subtotal: cartComputation.vatableSales,
           discount_amount: discountAmount,
-          tax_amount: Math.round(offlineTax * 100) / 100,
+          tax_amount: cartComputation.vatAmount,
           total_amount: cartTotal,
-          items: cart.map((c) => ({ product_name: c.name, variant_name: c.variantName, quantity: c.quantity, line_total: c.unitPrice * c.quantity })),
+          items: cartComputation.lineDetails.map((d) => ({
+            product_name: d.item.name,
+            variant_name: d.item.variantName,
+            category_name: d.catName || null,
+            quantity: d.item.quantity,
+            unit_price: d.item.unitPrice,
+            line_total: d.lineGross,
+            discount_type: d.preset ? d.preset.id : null,
+            discount_label: d.preset ? d.preset.label : null,
+            discount_pct: d.preset ? d.preset.pct : 0,
+            discount_id_number: d.preset ? d.item.discountIdNumber.trim() : null,
+            discount_amount: d.itemDisc,
+            net_line_total: d.netLine,
+          })),
           payments: effectivePayments,
+          notes: combinedNotes || null,
           offline: true,
         });
         setFeedback({ type: 'ok', msg: 'Order saved to offline queue. Will sync when connection restores.' });
@@ -518,7 +807,9 @@ export function PosAndKdsModule({
         await loadPosData();
       }
       setCart([]);
-      setDiscountAmount(0);
+      setDiscountPreset('NONE');
+      setCustomDiscountAmount(0);
+      setDiscountIdRef('');
       setOrderNotes('');
       setVoidHistory([]);
       setPaymentRows([{ method: 'CASH', amount: '', referenceNo: '' }]);
@@ -532,11 +823,13 @@ export function PosAndKdsModule({
   const buildThermalReceiptPayload = (saleRow: any): ThermalReceiptPayload => {
     const loc = locations.find((l) => l.id === (saleRow.location_id || posLocationId));
     const digital = extractDigitalReceiptFromSale(saleRow, loc);
+    const comp = computeReceiptComputationSummary(saleRow);
     return {
       businessName: 'MAXIMUS BARBECUE',
       locationName: saleRow.location_name || loc?.name || 'POS Terminal',
       locationAddress: saleRow.location_address || loc?.address || '',
       receiptNumber: String(saleRow.receipt_number || 'RECEIPT'),
+      status: saleRow.status || 'COMPLETED',
       soldAt: saleRow.sold_at || new Date().toISOString(),
       cashierName: saleRow.cashier_name || user.fullName,
       customerName: saleRow.customer_name || null,
@@ -546,17 +839,42 @@ export function PosAndKdsModule({
         const lineTotal = Number(it.line_total ?? it.lineTotal ?? 0);
         const vName = it.variant_name ?? it.variantName;
         const baseName = String(it.product_name ?? it.productName ?? 'Item');
+        const preset = getDiscountPresetMeta(it.discount_type ?? it.discountType);
+        const discAmt = Number(it.discount_amount ?? it.discountAmount ?? 0);
+        const discLabel = String(it.discount_label ?? it.discountLabel ?? preset?.label ?? '').trim();
+        const discId = String(it.discount_id_number ?? it.discountIdNumber ?? '').trim();
+        const netLine =
+          it.net_line_total !== undefined && it.net_line_total !== null
+            ? Number(it.net_line_total)
+            : it.netLineTotal !== undefined && it.netLineTotal !== null
+              ? Number(it.netLineTotal)
+              : Math.max(0, lineTotal - discAmt);
         return {
           name: vName && vName !== 'Standard' ? `${baseName} (${vName})` : baseName,
           qty,
           price: qty > 0 ? lineTotal / qty : lineTotal,
           lineTotal,
+          ...(discAmt > 0
+            ? {
+                discountLabel: discLabel || 'Discount',
+                discountIdNumber: discId || undefined,
+                discountAmount: discAmt,
+                netLineTotal: netLine,
+              }
+            : {}),
         };
       }),
-      subtotal: Number(saleRow.subtotal ?? saleRow.total_amount ?? 0),
-      taxAmount: Number(saleRow.tax_amount ?? 0),
-      discountAmount: Number(saleRow.discount_amount ?? 0),
-      totalAmount: Number(saleRow.total_amount ?? 0),
+      grossSales: comp.grossSales,
+      discountBreakdowns: comp.breakdowns.map((b) => ({
+        discountLabel: b.discountLabel,
+        discountIdNumber: b.discountIdNumber || undefined,
+        baseAmount: b.baseAmount,
+        discountAmount: b.discountAmount,
+      })),
+      subtotal: comp.vatableSales,
+      taxAmount: comp.vatAmount,
+      discountAmount: comp.totalDiscount,
+      totalAmount: comp.totalDue,
       payments: (saleRow.payments || []).map((p: any) => ({
         method: String(p.method || 'CASH'),
         amount: Number(p.amount || 0),
@@ -636,19 +954,69 @@ export function PosAndKdsModule({
     }
   };
 
+  const openRefundModal = (saleRow: any) => {
+    setRefundTarget(saleRow);
+    setRefundReason('');
+    setRefundPin('');
+    setRefundAuthorizerId('');
+    setRefundError('');
+    if (requiresRefundSupervisorPin(user)) {
+      setLoadingAuthorizers(true);
+      apiFetch<any[]>('/auth/operators')
+        .then((ops) => {
+          const eligible = (Array.isArray(ops) ? ops : []).filter((op) =>
+            isRefundAuthorizerRole(op.role_code, op.role_name),
+          );
+          setRefundAuthorizers(eligible);
+        })
+        .catch(() => {
+          setRefundAuthorizers([]);
+        })
+        .finally(() => setLoadingAuthorizers(false));
+    }
+  };
+
   const handleRefund = async () => {
     if (!refundTarget) return;
+    setRefundError('');
+    const cleanPin = refundPin.trim();
+    if (needsSupervisorPin && !/^\d{4,6}$/.test(cleanPin)) {
+      setRefundError('Enter a valid 4–6 digit Manager, Supervisor, Owner, or System Admin Shift PIN.');
+      return;
+    }
+
+    setRefundSubmitting(true);
     try {
-      await apiFetch(`/pos/sales/${refundTarget.id}/refund`, {
+      const updatedSale = await apiFetch<any>(`/pos/sales/${refundTarget.id}/refund`, {
         method: 'POST',
-        body: JSON.stringify({ reason: refundReason || 'Customer refund' }),
+        body: JSON.stringify({
+          reason: refundReason.trim() || 'Customer refund',
+          ...(needsSupervisorPin
+            ? {
+                authorizerPin: cleanPin,
+                ...(refundAuthorizerId ? { authorizerId: refundAuthorizerId } : {}),
+              }
+            : {}),
+        }),
       });
       setRefundTarget(null);
       setRefundReason('');
+      setRefundPin('');
+      setRefundAuthorizerId('');
+      setRefundError('');
       setFeedback({ type: 'ok', msg: 'Refund processed and reversing Journal Entry posted.' });
-      await loadPosData();
+      if (updatedSale) {
+        setReceiptModal(updatedSale);
+      }
+      if (mode === 'kds') {
+        await loadKdsOrders();
+      } else {
+        await loadPosData();
+      }
     } catch (err: any) {
-      setFeedback({ type: 'err', msg: err.message });
+      setRefundError(err?.message || 'Unable to process refund.');
+    } finally {
+      setRefundSubmitting(false);
     }
   };
 
@@ -739,6 +1107,18 @@ export function PosAndKdsModule({
               </button>
             )}
             <button
+              type="button"
+              onClick={() => setShowKdsHistory((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium ${
+                showKdsHistory
+                  ? 'border-slate-900 dark:border-slate-100 bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-950'
+                  : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+              }`}
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              {showKdsHistory ? 'Back to Kitchen Queue' : `Orders & Refunds (${salesHistory.length})`}
+            </button>
+            <button
               onClick={loadKdsOrders}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-800"
             >
@@ -814,7 +1194,55 @@ export function PosAndKdsModule({
           </div>
         )}
 
-        {currentLocationKdsDisabled || allLocationsKdsDisabled ? (
+        {showKdsHistory ? (
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/70 text-slate-500 dark:text-slate-400">
+                <tr>
+                  <th className="p-3 font-medium">Receipt #</th>
+                  <th className="p-3 font-medium">Date / Time</th>
+                  <th className="p-3 font-medium">Truck</th>
+                  <th className="p-3 font-medium">Channel · Status</th>
+                  <th className="p-3 font-medium text-right">Total</th>
+                  <th className="p-3 font-medium text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {salesHistory.map((s) => (
+                  <tr key={s.id} className="hover:bg-slate-50 dark:hover:bg-slate-800">
+                    <td className="p-3 font-mono font-semibold text-slate-900 dark:text-slate-50">{s.receipt_number}</td>
+                    <td className="p-3 font-mono text-slate-500 dark:text-slate-400">{String(s.sold_at).slice(0, 16).replace('T', ' ')}</td>
+                    <td className="p-3 text-slate-700 dark:text-slate-200">{s.location_name}</td>
+                    <td className="p-3">
+                      <span className={s.status === 'REFUNDED' ? 'text-red-700 dark:text-red-300 font-semibold' : 'text-emerald-700 dark:text-emerald-300 font-medium'}>
+                        {s.channel} · {s.status}
+                      </span>
+                    </td>
+                    <td className="p-3 text-right font-mono tabular-nums font-semibold">{formatPHP(s.total_amount)}</td>
+                    <td className="p-3 text-right space-x-2">
+                      <button
+                        type="button"
+                        onClick={() => setReceiptModal(s)}
+                        className="inline-flex items-center gap-1 text-slate-700 dark:text-slate-200 hover:text-slate-950 dark:hover:text-white font-medium hover:underline"
+                      >
+                        <Printer className="w-3.5 h-3.5" /> Receipt
+                      </button>
+                      {s.status === 'COMPLETED' && canInitiateRefund && (
+                        <button
+                          type="button"
+                          onClick={() => openRefundModal(s)}
+                          className="inline-flex items-center gap-1 text-red-700 dark:text-red-300 hover:underline"
+                        >
+                          <RotateCcw className="w-3 h-3" /> Refund
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : currentLocationKdsDisabled || allLocationsKdsDisabled ? (
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 text-center space-y-3">
             <ChefHat className="w-8 h-8 text-slate-500 dark:text-slate-400 mx-auto" />
             <div className="space-y-1 max-w-md mx-auto">
@@ -884,18 +1312,166 @@ export function PosAndKdsModule({
                           ))}
                         </ul>
                         {ord.notes && <p className="text-xs text-slate-600 dark:text-slate-300 italic">Order note: {ord.notes}</p>}
-                        <button
-                          onClick={() => advanceKds(ord.id, lane.next)}
-                          className="w-full rounded-lg bg-slate-900 dark:bg-slate-100 py-2 text-xs font-semibold text-white dark:text-slate-950 hover:bg-slate-800 dark:hover:bg-white"
-                        >
-                          {lane.btnLabel}
-                        </button>
+                        <div className="flex items-center gap-2">
+                          <button
+                            onClick={() => advanceKds(ord.id, lane.next)}
+                            className="flex-1 rounded-lg bg-slate-900 dark:bg-slate-100 py-2 text-xs font-semibold text-white dark:text-slate-950 hover:bg-slate-800 dark:hover:bg-white"
+                          >
+                            {lane.btnLabel}
+                          </button>
+                          {canInitiateRefund && (
+                            <button
+                              type="button"
+                              onClick={() => openRefundModal(ord)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-red-200 dark:border-red-800/80 bg-white dark:bg-slate-900 px-2.5 py-2 text-xs font-semibold text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40"
+                            >
+                              <RotateCcw className="w-3 h-3" /> Refund
+                            </button>
+                          )}
+                        </div>
                       </div>
                     ))
                   )}
                 </div>
               );
             })}
+          </div>
+        )}
+
+        {receiptModal && (
+          <ReceiptPrintPreviewModal
+            isOpen={Boolean(receiptModal)}
+            onClose={() => {
+              setReceiptModal(null);
+              setThermalPrintState(null);
+            }}
+            saleData={receiptModal}
+            initialPrinter={mappedPrinter}
+            locations={locations}
+            currentLocationId={posLocationId}
+            onPrinterChanged={(newPrinter) => {
+              setMappedPrinter(newPrinter);
+            }}
+            onPrintSuccess={(msg) => {
+              setFeedback({ type: 'ok', msg });
+            }}
+          />
+        )}
+
+        {refundTarget && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
+            <div className="w-full max-w-md rounded-xl bg-white dark:bg-slate-900 p-5 space-y-4 border border-slate-200 dark:border-slate-800">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h3 className="font-display text-base font-semibold text-slate-900 dark:text-slate-50">
+                    Authorize Refund — {refundTarget.receipt_number}
+                  </h3>
+                  <p className="text-xs text-slate-600 dark:text-slate-300 mt-1">
+                    Refunding {formatPHP(refundTarget.total_amount)} will mark the receipt REFUNDED and automatically post a reversing Journal Entry.
+                  </p>
+                </div>
+              </div>
+
+              {needsSupervisorPin && (
+                <div className="rounded-lg border border-amber-200 dark:border-amber-800/80 bg-amber-50/70 dark:bg-amber-950/35 p-3 space-y-2.5">
+                  <div className="flex items-start gap-2">
+                    <ShieldAlert className="w-4 h-4 text-amber-700 dark:text-amber-300 shrink-0 mt-0.5" />
+                    <div className="text-[11px] text-amber-900 dark:text-amber-200">
+                      <p className="font-semibold">Manager / Supervisor / Owner / System Admin PIN Required</p>
+                      <p className="opacity-90">
+                        Signed in as {user.fullName} ({user.roleName}). Enter an authorizing Shift PIN to confirm this refund.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-200 mb-1">
+                      Authorizing User
+                    </label>
+                    <select
+                      value={refundAuthorizerId}
+                      onChange={(e) => setRefundAuthorizerId(e.target.value)}
+                      disabled={loadingAuthorizers}
+                      className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100"
+                    >
+                      <option value="">Any Manager / Supervisor / Owner / Admin (Auto-Match PIN)</option>
+                      {refundAuthorizers.map((op) => (
+                        <option key={op.id} value={op.id} disabled={!op.has_pin || op.is_locked}>
+                          {op.full_name} · {op.role_name}
+                          {!op.has_pin ? ' (No PIN set)' : op.is_locked ? ' (Locked)' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-200 mb-1">
+                      Authorizer Shift PIN (4–6 digits)
+                    </label>
+                    <div className="relative">
+                      <Lock className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="password"
+                        inputMode="numeric"
+                        maxLength={6}
+                        autoComplete="off"
+                        placeholder="Enter 4–6 digit Shift PIN"
+                        value={refundPin}
+                        onChange={(e) => setRefundPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                        className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 pl-8 pr-3 py-2 text-xs font-mono tracking-widest text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+                  </div>
+
+                  {!loadingAuthorizers && refundAuthorizers.length > 0 && refundAuthorizers.every((op) => !op.has_pin) && (
+                    <p className="text-[11px] text-red-700 dark:text-red-300 font-medium">
+                      No Manager, Supervisor, Owner, or System Admin has a Shift PIN set yet. Configure one in Settings &amp; Devices → User Control.
+                    </p>
+                  )}
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">Refund Reason (for audit log)</label>
+                <input
+                  type="text"
+                  placeholder="Reason for refund (required for audit log)"
+                  value={refundReason}
+                  onChange={(e) => setRefundReason(e.target.value)}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-800 px-3 py-2 text-xs bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                />
+              </div>
+
+              {refundError && (
+                <div className="rounded-lg border border-red-200 dark:border-red-800/80 bg-red-50 dark:bg-red-950/50 px-3 py-2 text-xs font-medium text-red-700 dark:text-red-300">
+                  {refundError}
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={refundSubmitting}
+                  onClick={() => {
+                    setRefundTarget(null);
+                    setRefundPin('');
+                    setRefundAuthorizerId('');
+                    setRefundError('');
+                  }}
+                  className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={refundSubmitting || (needsSupervisorPin && !/^\d{4,6}$/.test(refundPin.trim()))}
+                  onClick={handleRefund}
+                  className="px-4 py-2 rounded-lg bg-red-600 text-white text-xs font-semibold hover:bg-red-700 disabled:opacity-50"
+                >
+                  {refundSubmitting ? 'Verifying & Refunding...' : 'Confirm Refund'}
+                </button>
+              </div>
+            </div>
           </div>
         )}
       </div>
@@ -1057,9 +1633,10 @@ export function PosAndKdsModule({
                     >
                       <Printer className="w-3.5 h-3.5" /> Print Preview &amp; QR
                     </button>
-                    {s.status === 'COMPLETED' && canRefund && (
+                    {s.status === 'COMPLETED' && canInitiateRefund && (
                       <button
-                        onClick={() => setRefundTarget(s)}
+                        type="button"
+                        onClick={() => openRefundModal(s)}
                         className="inline-flex items-center gap-1 text-red-700 dark:text-red-300 hover:underline"
                       >
                         <RotateCcw className="w-3 h-3" /> Refund
@@ -1177,62 +1754,260 @@ export function PosAndKdsModule({
               </select>
             </div>
 
-            <div className="max-h-60 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+            <div className="max-h-72 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
               {cart.length === 0 ? (
                 <p className="py-10 text-center text-xs text-slate-500 dark:text-slate-400">Select dishes on the left to build order</p>
               ) : (
-                cart.map((line) => (
-                  <div key={line.key} className="py-2.5 flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <p className="text-sm font-medium text-slate-900 dark:text-slate-50">{line.name}</p>
-                      <p className="text-xs text-slate-500 dark:text-slate-400">
-                        {line.variantName}
-                        {line.modifiers.length > 0 && ` · +${line.modifiers.map((m) => m.name).join(', ')}`}
-                      </p>
-                      {line.kitchenNotes && <p className="text-xs text-amber-700 dark:text-amber-300">Note: {line.kitchenNotes}</p>}
+                cartComputation.lineDetails.map(({ item: line, catName, eligible, lineGross, preset, itemDisc, netLine }) => {
+                  const needsId = preset !== null && !line.discountIdNumber.trim();
+                  return (
+                    <div key={line.key} className="py-2.5 space-y-1.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="text-sm font-medium text-slate-900 dark:text-slate-50">{line.name}</p>
+                          <p className="text-xs text-slate-500 dark:text-slate-400">
+                            {line.variantName}
+                            {line.modifiers.length > 0 && ` · +${line.modifiers.map((m) => m.name).join(', ')}`}
+                          </p>
+                          {line.kitchenNotes && <p className="text-xs text-amber-700 dark:text-amber-300">Note: {line.kitchenNotes}</p>}
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setCart((prev) =>
+                                prev
+                                  .map((x) => (x.key === line.key ? { ...x, quantity: x.quantity - 1 } : x))
+                                  .filter((x) => x.quantity > 0),
+                              )
+                            }
+                            className="w-7 h-7 rounded border border-slate-200 dark:border-slate-800 flex items-center justify-center hover:bg-slate-50 dark:hover:bg-slate-800"
+                          >
+                            <Minus className="w-3 h-3" />
+                          </button>
+                          <span className="w-5 text-center font-mono text-xs font-semibold">{line.quantity}</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setCart((prev) => prev.map((x) => (x.key === line.key ? { ...x, quantity: x.quantity + 1 } : x)))
+                            }
+                            className="w-7 h-7 rounded border border-slate-200 dark:border-slate-800 flex items-center justify-center hover:bg-slate-50 dark:hover:bg-slate-800"
+                          >
+                            <Plus className="w-3 h-3" />
+                          </button>
+                          <div className="w-20 text-right font-mono tabular-nums text-xs">
+                            <p className={`font-semibold ${itemDisc > 0 ? 'line-through text-slate-400 text-[11px]' : 'text-slate-900 dark:text-slate-50'}`}>
+                              {formatPHP(lineGross)}
+                            </p>
+                            {itemDisc > 0 && (
+                              <p className="font-bold text-emerald-700 dark:text-emerald-300">
+                                {formatPHP(netLine)}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      {eligible ? (
+                        <div className="space-y-1.5 pl-1">
+                          <div className="flex flex-wrap items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => updateCartLineDiscount(line.key, 'NONE')}
+                              className={`px-1.5 py-0.5 rounded border text-[10px] font-medium transition-colors ${
+                                line.discountType === 'NONE'
+                                  ? 'border-slate-700 bg-slate-800 text-white dark:border-slate-200 dark:bg-slate-200 dark:text-slate-950'
+                                  : 'border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800'
+                              }`}
+                            >
+                              Reg
+                            </button>
+                            {POS_DISCOUNT_PRESETS.map((p) => {
+                              const active = line.discountType === p.id;
+                              return (
+                                <button
+                                  key={p.id}
+                                  type="button"
+                                  onClick={() => updateCartLineDiscount(line.key, active ? 'NONE' : p.id)}
+                                  className={`px-1.5 py-0.5 rounded border text-[10px] font-medium transition-colors ${
+                                    active
+                                      ? 'border-emerald-700 bg-emerald-600 text-white'
+                                      : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                                  }`}
+                                >
+                                  {p.badgeLabel}
+                                </button>
+                              );
+                            })}
+                            {line.quantity > 1 && (
+                              <button
+                                type="button"
+                                onClick={() => splitCartLineUnit(line.key)}
+                                title="Split 1 unit into a separate line for individual discount / ID"
+                                className="ml-auto px-1.5 py-0.5 rounded border border-dashed border-slate-300 dark:border-slate-700 text-[10px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
+                              >
+                                Split 1
+                              </button>
+                            )}
+                          </div>
+
+                          {preset && (
+                            <div
+                              className={`flex items-center justify-between gap-2 rounded-lg border px-2 py-1 ${
+                                needsId
+                                  ? 'border-amber-400 dark:border-amber-600 bg-amber-50/70 dark:bg-amber-950/35'
+                                  : 'border-emerald-200 dark:border-emerald-800/80 bg-emerald-50/60 dark:bg-emerald-950/30'
+                              }`}
+                            >
+                              <input
+                                type="text"
+                                maxLength={60}
+                                placeholder={`${preset.idPlaceholder} (Required)`}
+                                value={line.discountIdNumber}
+                                onChange={(e) => updateCartLineIdNumber(line.key, e.target.value)}
+                                className="flex-1 min-w-0 bg-transparent text-[11px] font-mono text-slate-900 dark:text-slate-100 placeholder:font-sans placeholder:text-slate-500 dark:placeholder:text-slate-400 focus:outline-none"
+                              />
+                              <span
+                                className={`text-[10px] font-mono font-semibold shrink-0 ${
+                                  needsId ? 'text-amber-800 dark:text-amber-300' : 'text-emerald-700 dark:text-emerald-300'
+                                }`}
+                              >
+                                {needsId ? 'ID # Required' : `-${formatPHP(itemDisc)}`}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        (discountPreset !== 'NONE' || cartComputation.hasItemDiscounts) && (
+                          <p className="text-[10px] text-slate-500 dark:text-slate-400 pl-1">
+                            {catName || 'Other Category'} · Not eligible (Value Meals &amp; Ala Carte only)
+                          </p>
+                        )
+                      )}
                     </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <button
-                        onClick={() =>
-                          setCart((prev) =>
-                            prev
-                              .map((x) => (x.key === line.key ? { ...x, quantity: x.quantity - 1 } : x))
-                              .filter((x) => x.quantity > 0),
-                          )
-                        }
-                        className="w-7 h-7 rounded border border-slate-200 dark:border-slate-800 flex items-center justify-center hover:bg-slate-50 dark:hover:bg-slate-800"
-                      >
-                        <Minus className="w-3 h-3" />
-                      </button>
-                      <span className="w-5 text-center font-mono text-xs font-semibold">{line.quantity}</span>
-                      <button
-                        onClick={() =>
-                          setCart((prev) => prev.map((x) => (x.key === line.key ? { ...x, quantity: x.quantity + 1 } : x)))
-                        }
-                        className="w-7 h-7 rounded border border-slate-200 dark:border-slate-800 flex items-center justify-center hover:bg-slate-50 dark:hover:bg-slate-800"
-                      >
-                        <Plus className="w-3 h-3" />
-                      </button>
-                      <span className="w-20 text-right font-mono tabular-nums text-xs font-semibold">
-                        {formatPHP(line.unitPrice * line.quantity)}
-                      </span>
-                    </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
 
-            <div className="space-y-2 border-t border-slate-100 dark:border-slate-800/80 pt-3 text-xs">
-              <div className="flex items-center justify-between">
-                <span className="text-slate-600 dark:text-slate-300">Discount (PHP)</span>
-                <input
-                  type="number"
-                  min={0}
-                  value={discountAmount}
-                  onChange={(e) => setDiscountAmount(Math.max(0, Number(e.target.value)))}
-                  className="w-24 rounded border border-slate-200 dark:border-slate-800 px-2 py-1 text-right font-mono"
-                />
+            <div className="space-y-2.5 border-t border-slate-100 dark:border-slate-800/80 pt-3 text-xs">
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="inline-flex items-center gap-1 font-medium text-slate-700 dark:text-slate-200">
+                      <Percent className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
+                      Quick Apply Discount
+                    </span>
+                    <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                      (Value Meals &amp; Ala Carte)
+                    </span>
+                  </div>
+                  {cartComputation.breakdowns.length > 1 && (
+                    <span className="text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                      Mixed ({cartComputation.breakdowns.length} IDs)
+                    </span>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => applyBulkDiscountPreset('NONE')}
+                    className={`rounded-lg border px-2 py-1.5 text-[11px] font-medium text-left transition-colors ${
+                      !cartComputation.hasItemDiscounts && discountPreset === 'NONE'
+                        ? 'border-slate-900 dark:border-slate-100 bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-950'
+                        : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    None (0%)
+                  </button>
+                  {POS_DISCOUNT_PRESETS.map((preset) => {
+                    const selected =
+                      cartComputation.breakdowns.length === 1 &&
+                      cartComputation.breakdowns[0].discountType === preset.id;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => applyBulkDiscountPreset(preset.id)}
+                        className={`rounded-lg border px-2 py-1.5 text-[11px] font-medium text-left flex items-center justify-between gap-1 transition-colors ${
+                          selected
+                            ? 'border-emerald-700 dark:border-emerald-500 bg-emerald-600 text-white'
+                            : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <span className="truncate">{preset.shortLabel}</span>
+                        <span className={`font-mono font-semibold shrink-0 ${selected ? 'text-white' : 'text-emerald-700 dark:text-emerald-300'}`}>
+                          {preset.pctText}
+                        </span>
+                      </button>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    onClick={() => applyBulkDiscountPreset('CUSTOM')}
+                    className={`rounded-lg border px-2 py-1.5 text-[11px] font-medium text-left transition-colors ${
+                      discountPreset === 'CUSTOM' && !cartComputation.hasItemDiscounts
+                        ? 'border-slate-900 dark:border-slate-100 bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-950'
+                        : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    Custom (PHP)
+                  </button>
+                </div>
+
+                {activeDiscountPreset && cartComputation.breakdowns.length <= 1 && (
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-200 dark:border-emerald-800/80 bg-emerald-50/70 dark:bg-emerald-950/35 px-2.5 py-1.5">
+                    <input
+                      type="text"
+                      maxLength={60}
+                      placeholder={`Apply ${activeDiscountPreset.idPlaceholder} to all eligible`}
+                      value={discountIdRef}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setDiscountIdRef(val);
+                        setCart((prev) =>
+                          prev.map((l) =>
+                            l.discountType === activeDiscountPreset.id ? { ...l, discountIdNumber: val } : l,
+                          ),
+                        );
+                      }}
+                      className="flex-1 min-w-0 bg-transparent text-[11px] font-mono text-slate-800 dark:text-slate-100 placeholder:font-sans placeholder:text-slate-500 dark:placeholder:text-slate-400 focus:outline-none"
+                    />
+                    <span className="text-[11px] font-mono font-semibold text-emerald-800 dark:text-emerald-300 shrink-0">
+                      {activeDiscountPreset.pctText} off
+                    </span>
+                  </div>
+                )}
+
+                {discountPreset === 'CUSTOM' && !cartComputation.hasItemDiscounts && (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-slate-600 dark:text-slate-300 text-[11px]">Custom Discount (max {formatPHP(eligibleCartGross)})</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={eligibleCartGross}
+                      step="0.01"
+                      value={customDiscountAmount}
+                      onChange={(e) => setCustomDiscountAmount(Math.max(0, Number(e.target.value) || 0))}
+                      className="w-28 rounded border border-slate-200 dark:border-slate-800 px-2 py-1 text-right font-mono"
+                    />
+                  </div>
+                )}
+
+                {(discountPreset !== 'NONE' || cartComputation.hasItemDiscounts) && cart.length > 0 && eligibleCartGross === 0 && (
+                  <p className="rounded-lg border border-amber-200 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/35 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-300">
+                    No Value Meals or Ala Carte items in cart — ₱0.00 discount applied.
+                  </p>
+                )}
+
+                {cartComputation.missingIdLines.length > 0 && (
+                  <p className="rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 px-2.5 py-1.5 text-[11px] font-medium text-amber-900 dark:text-amber-200">
+                    Enter ID Number for {cartComputation.missingIdLines.map((m) => m.item.name).join(', ')} to verify discount before checkout.
+                  </p>
+                )}
               </div>
+
               <div>
                 <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-300 mb-1">Order Notes / Table Buzzer #</label>
                 <input
@@ -1243,9 +2018,45 @@ export function PosAndKdsModule({
                   className="w-full rounded border border-slate-200 dark:border-slate-800 px-2.5 py-1.5 text-xs"
                 />
               </div>
-              <div className="flex items-center justify-between pt-1 text-base font-bold text-slate-900 dark:text-slate-50">
-                <span>Total Due (VAT Incl.)</span>
-                <span className="font-mono tabular-nums text-lg">{formatPHP(cartTotal)}</span>
+
+              <div className="space-y-1 pt-1.5 border-t border-slate-100 dark:border-slate-800/80">
+                {discountAmount > 0 && (
+                  <>
+                    <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                      <span>Gross Sales</span>
+                      <span className="font-mono tabular-nums">{formatPHP(cartGross)}</span>
+                    </div>
+                    {cartComputation.breakdowns.map((b, idx) => (
+                      <div key={idx} className="flex items-center justify-between gap-2 text-[11px] text-emerald-700 dark:text-emerald-300">
+                        <span className="truncate">
+                          {b.discountLabel}
+                          {b.discountIdNumber ? ` · ID: ${b.discountIdNumber}` : ' · ID needed'}
+                        </span>
+                        <span className="font-mono tabular-nums shrink-0">-{formatPHP(b.discountAmount)}</span>
+                      </div>
+                    ))}
+                    <div className="flex items-center justify-between text-xs text-emerald-700 dark:text-emerald-300 font-semibold">
+                      <span>Total Discount</span>
+                      <span className="font-mono tabular-nums">-{formatPHP(discountAmount)}</span>
+                    </div>
+                  </>
+                )}
+                {cart.length > 0 && (
+                  <>
+                    <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+                      <span>VATable Sales</span>
+                      <span className="font-mono tabular-nums">{formatPHP(cartComputation.vatableSales)}</span>
+                    </div>
+                    <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+                      <span>VAT (12%)</span>
+                      <span className="font-mono tabular-nums">{formatPHP(cartComputation.vatAmount)}</span>
+                    </div>
+                  </>
+                )}
+                <div className="flex items-center justify-between text-base font-bold text-slate-900 dark:text-slate-50 pt-0.5">
+                  <span>Total Due (VAT Incl.)</span>
+                  <span className="font-mono tabular-nums text-lg">{formatPHP(cartTotal)}</span>
+                </div>
               </div>
             </div>
 
@@ -1320,11 +2131,15 @@ export function PosAndKdsModule({
             </div>
 
             <button
-              disabled={!cart.length || submitting}
+              disabled={!cart.length || submitting || cartComputation.missingIdLines.length > 0}
               onClick={handleCheckout}
               className="w-full rounded-lg bg-emerald-600 py-3 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-40"
             >
-              {submitting ? 'Recording Sale & Deducting FIFO Stock...' : `Charge ${formatPHP(cartTotal)}`}
+              {submitting
+                ? 'Recording Sale & Deducting FIFO Stock...'
+                : cartComputation.missingIdLines.length > 0
+                  ? 'Enter Discount ID # to Charge'
+                  : `Charge ${formatPHP(cartTotal)}`}
             </button>
           </div>
         </div>
@@ -1412,23 +2227,25 @@ export function PosAndKdsModule({
       )}
 
       {/* Centralized Thermal Print Preview & Printer Routing Modal */}
-      <ReceiptPrintPreviewModal
-        isOpen={Boolean(receiptModal)}
-        onClose={() => {
-          setReceiptModal(null);
-          setThermalPrintState(null);
-        }}
-        saleData={receiptModal}
-        initialPrinter={mappedPrinter}
-        locations={locations}
-        currentLocationId={posLocationId}
-        onPrinterChanged={(newPrinter) => {
-          setMappedPrinter(newPrinter);
-        }}
-        onPrintSuccess={(msg) => {
-          setFeedback({ type: 'ok', msg });
-        }}
-      />
+      {receiptModal && (
+        <ReceiptPrintPreviewModal
+          isOpen={Boolean(receiptModal)}
+          onClose={() => {
+            setReceiptModal(null);
+            setThermalPrintState(null);
+          }}
+          saleData={receiptModal}
+          initialPrinter={mappedPrinter}
+          locations={locations}
+          currentLocationId={posLocationId}
+          onPrinterChanged={(newPrinter) => {
+            setMappedPrinter(newPrinter);
+          }}
+          onPrintSuccess={(msg) => {
+            setFeedback({ type: 'ok', msg });
+          }}
+        />
+      )}
 
       {/* Customer Mobile Digital Receipt Preview Overlay */}
       {previewDigitalReceipt && (
@@ -1448,8 +2265,68 @@ export function PosAndKdsModule({
               Authorize Refund — {refundTarget.receipt_number}
             </h3>
             <p className="text-xs text-slate-600 dark:text-slate-300">
-              Refunding {formatPHP(refundTarget.total_amount)} will preserve the audit trail and automatically post an equal-and-opposite reversing Journal Entry.
+              Refunding {formatPHP(refundTarget.total_amount)} will preserve the audit trail, watermark the receipt as REFUNDED, and automatically post a reversing Journal Entry.
             </p>
+
+            {needsSupervisorPin && (
+              <div className="rounded-lg border border-amber-200 dark:border-amber-800/80 bg-amber-50/70 dark:bg-amber-950/35 p-3 space-y-2.5">
+                <div className="flex items-start gap-2">
+                  <ShieldAlert className="w-4 h-4 text-amber-700 dark:text-amber-300 shrink-0 mt-0.5" />
+                  <div className="text-[11px] text-amber-900 dark:text-amber-200">
+                    <p className="font-semibold">Manager / Supervisor / Owner / System Admin PIN Required</p>
+                    <p className="opacity-90">
+                      Signed in as {user.fullName} ({user.roleName}). Enter an authorizing Shift PIN to confirm this refund.
+                    </p>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-200 mb-1">
+                    Authorizing User
+                  </label>
+                  <select
+                    value={refundAuthorizerId}
+                    onChange={(e) => setRefundAuthorizerId(e.target.value)}
+                    disabled={loadingAuthorizers}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100"
+                  >
+                    <option value="">Any Manager / Supervisor / Owner / Admin (Auto-Match PIN)</option>
+                    {refundAuthorizers.map((op) => (
+                      <option key={op.id} value={op.id} disabled={!op.has_pin || op.is_locked}>
+                        {op.full_name} · {op.role_name}
+                        {!op.has_pin ? ' (No PIN set)' : op.is_locked ? ' (Locked)' : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-200 mb-1">
+                    Authorizer Shift PIN (4–6 digits)
+                  </label>
+                  <div className="relative">
+                    <Lock className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="password"
+                      inputMode="numeric"
+                      maxLength={6}
+                      autoComplete="off"
+                      placeholder="Enter 4–6 digit Shift PIN"
+                      value={refundPin}
+                      onChange={(e) => setRefundPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                      className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 pl-8 pr-3 py-2 text-xs font-mono tracking-widest text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                </div>
+
+                {!loadingAuthorizers && refundAuthorizers.length > 0 && refundAuthorizers.every((op) => !op.has_pin) && (
+                  <p className="text-[11px] text-red-700 dark:text-red-300 font-medium">
+                    No Manager, Supervisor, Owner, or System Admin has a Shift PIN set yet. Configure one in Settings &amp; Devices → User Control.
+                  </p>
+                )}
+              </div>
+            )}
+
             <div>
               <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">Refund Reason (for audit log)</label>
               <input
@@ -1460,10 +2337,34 @@ export function PosAndKdsModule({
                 className="w-full rounded-lg border border-slate-200 dark:border-slate-800 px-3 py-2 text-xs bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
               />
             </div>
+
+            {refundError && (
+              <div className="rounded-lg border border-red-200 dark:border-red-800/80 bg-red-50 dark:bg-red-950/50 px-3 py-2 text-xs font-medium text-red-700 dark:text-red-300">
+                {refundError}
+              </div>
+            )}
+
             <div className="flex justify-end gap-2">
-              <button onClick={() => setRefundTarget(null)} className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800">Cancel</button>
-              <button onClick={handleRefund} className="px-4 py-2 rounded-lg bg-red-600 text-white text-xs font-semibold">
-                Confirm Refund
+              <button
+                type="button"
+                disabled={refundSubmitting}
+                onClick={() => {
+                  setRefundTarget(null);
+                  setRefundPin('');
+                  setRefundAuthorizerId('');
+                  setRefundError('');
+                }}
+                className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={refundSubmitting || (needsSupervisorPin && !/^\d{4,6}$/.test(refundPin.trim()))}
+                onClick={handleRefund}
+                className="px-4 py-2 rounded-lg bg-red-600 text-white text-xs font-semibold hover:bg-red-700 disabled:opacity-50"
+              >
+                {refundSubmitting ? 'Verifying & Refunding...' : 'Confirm Refund'}
               </button>
             </div>
           </div>
