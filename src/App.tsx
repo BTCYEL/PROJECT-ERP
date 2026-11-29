@@ -268,9 +268,9 @@ function AppShell() {
     try {
       const qs = locId && locId !== 'ALL' ? `?locationId=${encodeURIComponent(locId)}` : '';
       const notifs = await apiFetch<any[]>(`/notifications${qs}`);
-      setNotifications(notifs);
+      setNotifications(Array.isArray(notifs) ? notifs : []);
     } catch {
-      // Handled gracefully if session expires or lacks permissions
+      setNotifications([]);
     }
   };
 
@@ -282,8 +282,8 @@ function AppShell() {
         apiFetch<any[]>(`/notifications${qs}`),
         apiFetch<{ employees: any[]; attendance: any[] }>('/attendance/kiosk').catch(() => null),
       ]);
-      setLocations(locs);
-      setNotifications(notifs);
+      setLocations(Array.isArray(locs) ? locs : []);
+      setNotifications(Array.isArray(notifs) ? notifs : []);
       if (kiosk) setKioskData(kiosk);
     } catch {
       // Handled gracefully if session expires or lacks permissions
@@ -599,8 +599,8 @@ function AppShell() {
     );
   }
 
-  const unreadCount = notifications.filter((n) => n.is_read === 0).length;
-  const unackHuddleCount = activeHeaderHuddles.filter((h) => !h.acknowledgedBy.includes(user.id)).length;
+  const unreadCount = (Array.isArray(notifications) ? notifications : []).filter((n) => n?.is_read === 0).length;
+  const unackHuddleCount = (Array.isArray(activeHeaderHuddles) ? activeHeaderHuddles : []).filter((h) => !h?.acknowledgedBy?.includes(user?.id)).length;
   const activeItem = NAV_ITEMS.find((n) => n.id === currentTab) || visibleNav[0];
   const groups = Array.from(new Set(visibleNav.map((n) => n.group)));
 

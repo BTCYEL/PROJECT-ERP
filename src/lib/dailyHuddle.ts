@@ -81,8 +81,9 @@ const PRIORITY_RANK: Record<HuddlePriority, number> = {
   NORMAL: 1,
 };
 
-export function sortDailyHuddles(huddles: DailyHuddleItem[]): DailyHuddleItem[] {
-  return [...huddles].sort((a, b) => {
+export function sortDailyHuddles(huddles: DailyHuddleItem[] | null | undefined): DailyHuddleItem[] {
+  const safe = Array.isArray(huddles) ? huddles : [];
+  return [...safe].sort((a, b) => {
     if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
     if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
     const pDiff = (PRIORITY_RANK[b.priority] || 1) - (PRIORITY_RANK[a.priority] || 1);
@@ -92,7 +93,7 @@ export function sortDailyHuddles(huddles: DailyHuddleItem[]): DailyHuddleItem[] 
 }
 
 export function filterActiveHuddlesForInterface(
-  huddles: DailyHuddleItem[],
+  huddles: DailyHuddleItem[] | null | undefined,
   opts: {
     channel: HuddleChannel;
     includeMobileChannel?: boolean;
@@ -100,10 +101,11 @@ export function filterActiveHuddlesForInterface(
     now?: Date;
   },
 ): DailyHuddleItem[] {
+  const safeHuddles = Array.isArray(huddles) ? huddles : [];
   const now = opts.now || new Date();
   const normalizedLoc = opts.locationId && opts.locationId !== 'ALL' ? opts.locationId : null;
 
-  const matching = huddles.filter((h) => {
+  const matching = safeHuddles.filter((h) => {
     if (!h.isActive) return false;
     if (isHuddleExpired(h, now)) return false;
 
