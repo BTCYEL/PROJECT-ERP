@@ -75,6 +75,10 @@ service cloud.firestore {
       return arr is list && arr.size() <= maxLen && (arr.size() == 0 || arr[0] is map);
     }
 
+    function isBoundedIdList(arr, maxLen) {
+      return arr is list && arr.size() <= maxLen && (arr.size() == 0 || isValidId(arr[0]));
+    }
+
     function preservesImmutableOwnerAndCreated() {
       return incoming().id == existing().id
         && incoming().ownerUid == existing().ownerUid
@@ -156,7 +160,7 @@ service cloud.firestore {
 
     function isValidProduct(data) {
       return data.keys().hasAll(['id', 'ownerUid', 'sku', 'name', 'description', 'imageUrl', 'categoryId', 'basePrice', 'packagingCost', 'directLaborCost', 'targetFoodCostPct', 'taxConfigId', 'expiryDate', 'isAvailable', 'variants', 'modifiers', 'recipeYieldQty', 'prepInstructions', 'ingredients', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'ownerUid', 'sku', 'name', 'description', 'imageUrl', 'categoryId', 'basePrice', 'packagingCost', 'directLaborCost', 'targetFoodCostPct', 'taxConfigId', 'expiryDate', 'isAvailable', 'variants', 'modifiers', 'recipeYieldQty', 'prepInstructions', 'ingredients', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerUid', 'sku', 'name', 'description', 'imageUrl', 'categoryId', 'basePrice', 'packagingCost', 'directLaborCost', 'targetFoodCostPct', 'taxConfigId', 'expiryDate', 'isAvailable', 'locationScope', 'applicableLocationIds', 'variants', 'modifiers', 'recipeYieldQty', 'prepInstructions', 'ingredients', 'createdAt', 'updatedAt'])
         && isValidId(data.id)
         && isValidId(data.ownerUid)
         && isValidString(data.sku, 1, 64)
@@ -171,6 +175,8 @@ service cloud.firestore {
         && isNullableString(data.taxConfigId, 128)
         && isNullableString(data.expiryDate, 40)
         && data.isAvailable is bool
+        && (!('locationScope' in data) || data.locationScope in ['ALL', 'SPECIFIC'])
+        && (!('applicableLocationIds' in data) || isBoundedIdList(data.applicableLocationIds, 25))
         && isBoundedMapList(data.variants, 25)
         && isBoundedMapList(data.modifiers, 40)
         && isValidNum(data.recipeYieldQty) && data.recipeYieldQty > 0
@@ -182,7 +188,7 @@ service cloud.firestore {
 
     function isValidInventoryItem(data) {
       return data.keys().hasAll(['id', 'ownerUid', 'sku', 'name', 'itemType', 'baseUomId', 'uomCode', 'costingMethod', 'minStockLevel', 'reorderPoint', 'lastUnitCost', 'weightedAvgCost', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'ownerUid', 'sku', 'name', 'itemType', 'baseUomId', 'uomCode', 'costingMethod', 'minStockLevel', 'reorderPoint', 'lastUnitCost', 'weightedAvgCost', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerUid', 'sku', 'name', 'itemType', 'baseUomId', 'uomCode', 'costingMethod', 'minStockLevel', 'reorderPoint', 'lastUnitCost', 'weightedAvgCost', 'locationScope', 'applicableLocationIds', 'createdAt', 'updatedAt'])
         && isValidId(data.id)
         && isValidId(data.ownerUid)
         && isValidString(data.sku, 1, 64)
@@ -195,6 +201,8 @@ service cloud.firestore {
         && isValidNum(data.reorderPoint) && data.reorderPoint >= 0
         && isValidNum(data.lastUnitCost) && data.lastUnitCost >= 0
         && isValidNum(data.weightedAvgCost) && data.weightedAvgCost >= 0
+        && (!('locationScope' in data) || data.locationScope in ['ALL', 'SPECIFIC'])
+        && (!('applicableLocationIds' in data) || isBoundedIdList(data.applicableLocationIds, 25))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -821,9 +829,10 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           isBootstrapAdmin() ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['sku', 'name', 'description', 'imageUrl', 'categoryId', 'basePrice', 'packagingCost', 'directLaborCost', 'targetFoodCostPct', 'taxConfigId', 'expiryDate', 'isAvailable', 'variants', 'modifiers', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['sku', 'name', 'description', 'imageUrl', 'categoryId', 'basePrice', 'packagingCost', 'directLaborCost', 'targetFoodCostPct', 'taxConfigId', 'expiryDate', 'isAvailable', 'locationScope', 'applicableLocationIds', 'variants', 'modifiers', 'updatedAt']) ||
           incoming().diff(existing()).affectedKeys().hasOnly(['basePrice', 'packagingCost', 'directLaborCost', 'targetFoodCostPct', 'prepInstructions', 'ingredients', 'updatedAt']) ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['isAvailable', 'updatedAt'])
+          incoming().diff(existing()).affectedKeys().hasOnly(['isAvailable', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['locationScope', 'applicableLocationIds', 'updatedAt'])
         );
       allow delete: if isValidId(productId) && isDocOwner();
     }
@@ -840,7 +849,8 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           isBootstrapAdmin() ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['sku', 'name', 'itemType', 'baseUomId', 'uomCode', 'costingMethod', 'minStockLevel', 'reorderPoint', 'lastUnitCost', 'weightedAvgCost', 'updatedAt'])
+          incoming().diff(existing()).affectedKeys().hasOnly(['sku', 'name', 'itemType', 'baseUomId', 'uomCode', 'costingMethod', 'minStockLevel', 'reorderPoint', 'lastUnitCost', 'weightedAvgCost', 'locationScope', 'applicableLocationIds', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['locationScope', 'applicableLocationIds', 'updatedAt'])
         );
       allow delete: if isValidId(itemId) && isDocOwner();
     }

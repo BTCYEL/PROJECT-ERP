@@ -11,9 +11,16 @@ import {
   AlertTriangle,
   BellRing,
   CheckCircle2,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { apiFetch, formatNum, formatPHP } from '../lib/api.ts';
 import { evaluateIngredientThreshold } from '../lib/inventoryAlerts.ts';
+import {
+  formatLocationScopeSummary,
+  isItemApplicableToLocation,
+  LocationScope,
+  normalizeLocationApplicability,
+} from '../lib/locationApplicability.ts';
 import { AuthUser, LocationRow, PERMISSIONS } from '../types/erp.ts';
 import { PredictiveProcurementPanel } from './PredictiveProcurementPanel.tsx';
 import { WasteManagementPanel } from './WasteManagementPanel.tsx';
@@ -25,6 +32,7 @@ interface Props {
   onLocationChange?: (locationId: string) => void;
   onNotificationsChanged?: () => Promise<void> | void;
   onNavigate?: (tab: string) => void;
+  onQuickAction?: (tab: string, action?: string) => void;
   quickAction?: { action: string; nonce: number } | null;
   onQuickActionHandled?: () => void;
 }
@@ -36,10 +44,12 @@ export function InventoryModule({
   onLocationChange,
   onNotificationsChanged,
   onNavigate,
+  onQuickAction,
   quickAction,
   onQuickActionHandled,
 }: Props) {
   const [locFilter, setLocFilter] = useState(activeLocationId === 'ALL' ? '' : activeLocationId);
+  const [showNonApplicable, setShowNonApplicable] = useState(false);
   const [subTab, setSubTab] = useState<'stock' | 'waste' | 'predictive' | 'batches' | 'movements'>('stock');
   const [thresholdFilter, setThresholdFilter] = useState<'ALL' | 'BELOW_SAFETY' | 'BELOW_REORDER' | 'RAW_ONLY'>('ALL');
   const canCreatePo =
@@ -69,6 +79,8 @@ export function InventoryModule({
     lastUnitCost: '0',
     reorderPoint: '0',
     minStockLevel: '0',
+    locationScope: 'ALL' as LocationScope,
+    applicableLocationIds: [] as string[],
   });
 
   const runThresholdScan = async (onlyIfNeverNotified: boolean) => {
@@ -216,12 +228,15 @@ export function InventoryModule({
       lastUnitCost: '0',
       reorderPoint: '0',
       minStockLevel: '0',
+      locationScope: 'ALL',
+      applicableLocationIds: [],
     });
     setModal('addItem');
   };
 
   const openEditItem = (item: any) => {
     setErr('');
+    const rule = normalizeLocationApplicability(item);
     setItemForm({
       id: item.id,
       sku: item.sku || '',
@@ -232,6 +247,8 @@ export function InventoryModule({
       lastUnitCost: String(item.last_unit_cost ?? 0),
       reorderPoint: String(item.reorder_point ?? 0),
       minStockLevel: String(item.min_stock_level ?? 0),
+      locationScope: rule.locationScope,
+      applicableLocationIds: rule.applicableLocationIds,
     });
     setModal('editItem');
   };
@@ -250,6 +267,8 @@ export function InventoryModule({
         lastUnitCost: Number(itemForm.lastUnitCost || 0),
         reorderPoint: Number(itemForm.reorderPoint || 0),
         minStockLevel: Number(itemForm.minStockLevel || 0),
+        locationScope: itemForm.locationScope,
+        applicableLocationIds: itemForm.locationScope === 'SPECIFIC' ? itemForm.applicableLocationIds : [],
       };
       if (modal === 'addItem') {
         const res = await apiFetch<any>('/inventory/items', { method: 'POST', body: JSON.stringify(payload) });
@@ -287,19 +306,31 @@ export function InventoryModule({
     }
   };
 
-  const enrichedItems = useMemo(() => {
+  const allEnrichedItems = useMemo(() => {
     return (data.items || []).map((item: any) => {
       const evalRes = evaluateIngredientThreshold({
         onHandQty: Number(item.on_hand_qty || 0),
         safetyStock: Number(item.safety_stock_level ?? item.min_stock_level ?? 0),
         reorderPoint: Number(item.reorder_point || 0),
       });
+      const isApplicableToActiveLoc = !locFilter || isItemApplicableToLocation(item, locFilter);
       return {
         ...item,
+        isApplicableToActiveLoc,
         thresholdEval: evalRes,
       };
     });
-  }, [data.items]);
+  }, [data.items, locFilter]);
+
+  const hiddenNonApplicableCount = useMemo(() => {
+    if (!locFilter) return 0;
+    return allEnrichedItems.filter((i: any) => !i.isApplicableToActiveLoc && Number(i.on_hand_qty || 0) <= 0).length;
+  }, [allEnrichedItems, locFilter]);
+
+  const enrichedItems = useMemo(() => {
+    if (!locFilter || showNonApplicable) return allEnrichedItems;
+    return allEnrichedItems.filter((i: any) => i.isApplicableToActiveLoc || Number(i.on_hand_qty || 0) > 0);
+  }, [allEnrichedItems, locFilter, showNonApplicable]);
 
   const belowSafetyItems = useMemo(
     () => enrichedItems.filter((i: any) => i.thresholdEval.status === 'BELOW_SAFETY'),
@@ -362,6 +393,15 @@ export function InventoryModule({
               <option key={l.id} value={l.id}>{l.name}</option>
             ))}
           </select>
+          {onQuickAction && (
+            <button
+              type="button"
+              onClick={() => onQuickAction('settings', 'catalog-locations')}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" /> Location Rules
+            </button>
+          )}
           <button
             onClick={openAddItem}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
@@ -585,34 +625,51 @@ export function InventoryModule({
         </div>
 
         {subTab === 'stock' && (
-          <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg border border-slate-200 dark:border-slate-800">
-            {([
-              { id: 'ALL', label: `All (${enrichedItems.length})` },
-              { id: 'BELOW_SAFETY', label: `Below Safety (${belowSafetyItems.length})` },
-              { id: 'BELOW_REORDER', label: `Low Stock (${belowReorderItems.length})` },
-              { id: 'RAW_ONLY', label: 'Raw Ingredients' },
-            ] as const).map((f) => {
-              const isActive = thresholdFilter === f.id;
-              const isDanger = f.id === 'BELOW_SAFETY' && belowSafetyItems.length > 0;
-              return (
-                <button
-                  key={f.id}
-                  type="button"
-                  onClick={() => setThresholdFilter(f.id)}
-                  className={`px-2.5 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 ${
-                    isActive
-                      ? isDanger
-                        ? 'bg-red-600 text-white shadow-sm'
-                        : 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-50 shadow-sm'
-                      : isDanger
-                      ? 'text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/70'
-                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-                  }`}
-                >
-                  {f.label}
-                </button>
-              );
-            })}
+          <div className="flex flex-wrap items-center gap-2">
+            {hiddenNonApplicableCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowNonApplicable((prev) => !prev)}
+                className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${
+                  showNonApplicable
+                    ? 'border-slate-900 dark:border-slate-100 bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-950'
+                    : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                }`}
+              >
+                {showNonApplicable
+                  ? `Hide ${hiddenNonApplicableCount} Non-Applicable`
+                  : `Show ${hiddenNonApplicableCount} Non-Applicable`}
+              </button>
+            )}
+            <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg border border-slate-200 dark:border-slate-800">
+              {([
+                { id: 'ALL', label: `All (${enrichedItems.length})` },
+                { id: 'BELOW_SAFETY', label: `Below Safety (${belowSafetyItems.length})` },
+                { id: 'BELOW_REORDER', label: `Low Stock (${belowReorderItems.length})` },
+                { id: 'RAW_ONLY', label: 'Raw Ingredients' },
+              ] as const).map((f) => {
+                const isActive = thresholdFilter === f.id;
+                const isDanger = f.id === 'BELOW_SAFETY' && belowSafetyItems.length > 0;
+                return (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => setThresholdFilter(f.id)}
+                    className={`px-2.5 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 ${
+                      isActive
+                        ? isDanger
+                          ? 'bg-red-600 text-white shadow-sm'
+                          : 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-50 shadow-sm'
+                        : isDanger
+                        ? 'text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/70'
+                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
         )}
       </div>
@@ -657,9 +714,16 @@ export function InventoryModule({
                       <td className="p-3 font-mono text-slate-500 dark:text-slate-400">{item.sku}</td>
                       <td className="p-3">
                         <div className="font-semibold text-slate-900 dark:text-slate-50">{item.name}</div>
-                        {item.item_type && item.item_type !== 'RAW_MATERIAL' && (
-                          <div className="text-[10px] font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wide">{item.item_type.replace('_', ' ')}</div>
-                        )}
+                        <div className="text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                          {item.item_type && item.item_type !== 'RAW_MATERIAL'
+                            ? `${item.item_type.replace('_', ' ')} · `
+                            : ''}
+                          <span className={!item.isApplicableToActiveLoc ? 'text-amber-700 dark:text-amber-300 font-semibold' : ''}>
+                            {!item.isApplicableToActiveLoc
+                              ? 'Not applicable at this location'
+                              : formatLocationScopeSummary(item, locations)}
+                          </span>
+                        </div>
                       </td>
                       <td className="p-3 text-slate-600 dark:text-slate-300">{item.costing_method}</td>
                       <td
@@ -1011,6 +1075,60 @@ export function InventoryModule({
                   className="w-full rounded-lg border border-slate-200 dark:border-slate-800 px-3 py-2 text-xs font-mono text-right"
                 />
               </div>
+            </div>
+
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/70 p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">Location Applicability</span>
+                <select
+                  value={itemForm.locationScope}
+                  onChange={(e) => {
+                    const nextScope = e.target.value === 'SPECIFIC' ? 'SPECIFIC' : 'ALL';
+                    setItemForm((f) => ({
+                      ...f,
+                      locationScope: nextScope,
+                      applicableLocationIds:
+                        nextScope === 'ALL'
+                          ? []
+                          : f.applicableLocationIds.length > 0
+                            ? f.applicableLocationIds
+                            : locations.map((l) => l.id),
+                    }));
+                  }}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-[11px] font-medium"
+                >
+                  <option value="ALL">All Trucks &amp; Commissary</option>
+                  <option value="SPECIFIC">Selected Locations Only</option>
+                </select>
+              </div>
+              {itemForm.locationScope === 'SPECIFIC' && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-1">
+                  {locations.map((loc) => {
+                    const checked = itemForm.applicableLocationIds.includes(loc.id);
+                    return (
+                      <label
+                        key={loc.id}
+                        className="flex items-center gap-2 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-[11px] text-slate-700 dark:text-slate-200 cursor-pointer"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) => {
+                            const isOn = e.target.checked;
+                            setItemForm((f) => ({
+                              ...f,
+                              applicableLocationIds: isOn
+                                ? Array.from(new Set([...f.applicableLocationIds, loc.id]))
+                                : f.applicableLocationIds.filter((id) => id !== loc.id),
+                            }));
+                          }}
+                        />
+                        <span className="truncate">{loc.name}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
             <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800/80">

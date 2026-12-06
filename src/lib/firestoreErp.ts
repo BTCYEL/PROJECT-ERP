@@ -57,6 +57,10 @@ import {
   SPEND_PER_POINT_PHP,
   WELCOME_POINTS_BONUS,
 } from './loyaltyKiosk.ts';
+import {
+  isItemApplicableToLocation,
+  normalizeLocationApplicability,
+} from './locationApplicability.ts';
 
 const ACTIVE_USER_SESSION_KEY = 'maximus_bbq_active_erp_user_id';
 const SIGNED_OUT_SESSION_KEY = 'maximus_bbq_erp_signed_out';
@@ -2141,6 +2145,7 @@ function getProductCostingList(snap: WorkspaceSnapshot) {
         uom_id: ing.uomId,
         waste_factor_pct: Number(ing.wasteFactorPct || 0),
         item_name: invItem?.name || 'Ingredient',
+        item_type: invItem?.itemType || 'RAW_MATERIAL',
         base_uom_id: invItem?.baseUomId || ing.uomId,
         costing_method: invItem?.costingMethod || 'FIFO',
         last_unit_cost: invItem?.lastUnitCost || 0,
@@ -2155,6 +2160,13 @@ function getProductCostingList(snap: WorkspaceSnapshot) {
     const grossProfit = round2(Number(p.basePrice) - directCost);
     const foodCostPct = Number(p.basePrice) > 0 ? round2((ingredientCost / Number(p.basePrice)) * 100) : 0;
     const marginPct = Number(p.basePrice) > 0 ? round2((grossProfit / Number(p.basePrice)) * 100) : 0;
+
+    const normLoc = normalizeLocationApplicability({
+      locationScope: p.locationScope,
+      applicableLocationIds: Array.isArray(p.applicableLocationIds)
+        ? p.applicableLocationIds.map((lid: string) => toLogicalId(lid, snap.uid))
+        : [],
+    });
 
     return {
       id: toLogicalId(p.id, snap.uid),
@@ -2175,6 +2187,8 @@ function getProductCostingList(snap: WorkspaceSnapshot) {
       is_inclusive: tc?.isInclusive ? 1 : 0,
       expiry_date: p.expiryDate || null,
       is_available: p.isAvailable ? 1 : 0,
+      location_scope: normLoc.locationScope,
+      applicable_location_ids: normLoc.applicableLocationIds,
       variants: (p.variants || []).map((v: any) => ({
         id: v.id,
         product_id: toLogicalId(p.id, snap.uid),
@@ -3846,12 +3860,90 @@ export async function firestoreApiRequest<T = any>(rawPath: string, options: Req
   // 3. POS & KDS
   if (pathname === '/pos/catalog' && method === 'GET') {
     assertPerm(user, PERMISSIONS.POS_SELL);
+    const locFilter = (qs.get('locationId') || '').trim();
+    const locDocFilter = locFilter && locFilter !== 'ALL' ? toDocId(locFilter, uid) : '';
+    const onHandMap = new Map<string, number>();
+    for (const b of snap.stockBatches) {
+      if (locDocFilter && b.locationId !== locDocFilter) continue;
+      onHandMap.set(b.inventoryItemId, (onHandMap.get(b.inventoryItemId) || 0) + Number(b.remainingQty || 0));
+    }
+    const itemById = new Map(snap.inventoryItems.map((item) => [item.id, item]));
+    const fgBySku = new Map<string, any>();
+    const fgByName = new Map<string, any>();
+    for (const item of snap.inventoryItems) {
+      if (String(item.itemType || 'RAW_MATERIAL') !== 'FINISHED_GOOD') continue;
+      const skuKey = String(item.sku || '').trim().toLowerCase();
+      const nameKey = String(item.name || '').trim().toLowerCase();
+      if (skuKey) fgBySku.set(skuKey, item);
+      if (nameKey) fgByName.set(nameKey, item);
+    }
+
     const categories = [...snap.categories]
       .filter((c) => c.showInPos !== false)
       .sort((a, b) => a.sortOrder - b.sortOrder)
       .map((c) => ({ id: toLogicalId(c.id, uid), name: c.name, sort_order: c.sortOrder, show_in_pos: true }));
     const visibleCatIds = new Set(categories.map((c) => c.id));
-    const products = getProductCostingList(snap).filter((p) => p.is_available === 1 && visibleCatIds.has(p.category_id));
+    const products = getProductCostingList(snap)
+      .filter(
+        (p) =>
+          p.is_available === 1 &&
+          visibleCatIds.has(p.category_id) &&
+          (!locFilter || locFilter === 'ALL' || isItemApplicableToLocation(p, locFilter)),
+      )
+      .map((p) => {
+        const fgIngredients = (p.recipe?.ingredients || []).filter(
+          (ing: any) => String(ing.item_type || 'RAW_MATERIAL') === 'FINISHED_GOOD',
+        );
+        let onHandServings: number | null = null;
+        let finishedGoodQty: number | null = null;
+        let finishedGoodUom: string | null = null;
+        let finishedGoodName: string | null = null;
+
+        if (fgIngredients.length > 0) {
+          let minServings = Infinity;
+          const yieldQty = Number(p.recipe?.yield_qty || 1) || 1;
+          for (const ing of fgIngredients) {
+            const effQty = (Number(ing.quantity || 0) * (1 + Number(ing.waste_factor_pct || 0) / 100)) / yieldQty;
+            let reqBaseQty = effQty;
+            try {
+              reqBaseQty = convertQty(effQty, ing.uom_id, ing.base_uom_id, snap);
+            } catch {
+              reqBaseQty = effQty;
+            }
+            if (reqBaseQty > 0) {
+              const invDocId = toDocId(ing.inventory_item_id, uid);
+              const invItem = itemById.get(invDocId);
+              const onHandQty = Math.max(0, onHandMap.get(invDocId) || 0);
+              const possible = Math.max(0, Math.floor(onHandQty / reqBaseQty + 1e-6));
+              if (possible < minServings) {
+                minServings = possible;
+                finishedGoodQty = round2(onHandQty);
+                finishedGoodUom = invItem?.uomCode || ing.uom_code || null;
+                finishedGoodName = invItem?.name || ing.item_name || null;
+              }
+            }
+          }
+          onHandServings = Number.isFinite(minServings) ? minServings : null;
+        } else {
+          const matchedFg =
+            fgBySku.get(String(p.sku || '').trim().toLowerCase()) ||
+            fgByName.get(String(p.name || '').trim().toLowerCase());
+          if (matchedFg) {
+            const onHandQty = Math.max(0, onHandMap.get(matchedFg.id) || 0);
+            onHandServings = Math.max(0, Math.floor(onHandQty + 1e-6));
+            finishedGoodQty = round2(onHandQty);
+            finishedGoodUom = matchedFg.uomCode || null;
+            finishedGoodName = matchedFg.name || null;
+          }
+        }
+        return {
+          ...p,
+          on_hand_servings: onHandServings,
+          finished_good_qty: finishedGoodQty,
+          finished_good_uom: finishedGoodUom,
+          finished_good_name: finishedGoodName,
+        };
+      });
     const customers = [...snap.customers]
       .sort((a, b) => String(a.fullName).localeCompare(String(b.fullName)))
       .map((c) => ({
@@ -4083,19 +4175,29 @@ export async function firestoreApiRequest<T = any>(rawPath: string, options: Req
         .map((c) => ({ id: toLogicalId(c.id, uid), name: c.name, sort_order: c.sortOrder, show_in_pos: c.showInPos !== false })),
       inventoryItems: [...snap.inventoryItems]
         .sort((a, b) => String(a.name).localeCompare(String(b.name)))
-        .map((i) => ({
-          id: toLogicalId(i.id, uid),
-          sku: i.sku,
-          name: i.name,
-          item_type: i.itemType,
-          base_uom_id: i.baseUomId,
-          uom_code: i.uomCode,
-          costing_method: i.costingMethod,
-          min_stock_level: i.minStockLevel,
-          reorder_point: i.reorderPoint,
-          last_unit_cost: i.lastUnitCost,
-          weighted_avg_cost: i.weightedAvgCost,
-        })),
+        .map((i) => {
+          const normLoc = normalizeLocationApplicability({
+            locationScope: i.locationScope,
+            applicableLocationIds: Array.isArray(i.applicableLocationIds)
+              ? i.applicableLocationIds.map((lid: string) => toLogicalId(lid, uid))
+              : [],
+          });
+          return {
+            id: toLogicalId(i.id, uid),
+            sku: i.sku,
+            name: i.name,
+            item_type: i.itemType,
+            base_uom_id: i.baseUomId,
+            uom_code: i.uomCode,
+            costing_method: i.costingMethod,
+            min_stock_level: i.minStockLevel,
+            reorder_point: i.reorderPoint,
+            last_unit_cost: i.lastUnitCost,
+            weighted_avg_cost: i.weightedAvgCost,
+            location_scope: normLoc.locationScope,
+            applicable_location_ids: normLoc.applicableLocationIds,
+          };
+        }),
       uoms: snap.meta?.uoms || [],
       taxConfigs: snap.taxConfigs.map((t) => ({
         id: toLogicalId(t.id, uid),
@@ -4247,7 +4349,22 @@ export async function firestoreApiRequest<T = any>(rawPath: string, options: Req
 
   if (pathname === '/products' && method === 'POST') {
     assertPerm(user, PERMISSIONS.PRODUCT_MANAGE);
-    const { sku, name, description, imageUrl, categoryId, basePrice, packagingCost, directLaborCost, targetFoodCostPct, taxConfigId, expiryDate, ingredients } = body || {};
+    const {
+      sku,
+      name,
+      description,
+      imageUrl,
+      categoryId,
+      basePrice,
+      packagingCost,
+      directLaborCost,
+      targetFoodCostPct,
+      taxConfigId,
+      expiryDate,
+      ingredients,
+      locationScope,
+      applicableLocationIds,
+    } = body || {};
     const cleanName = String(name || '').trim();
     if (!cleanName) throw new Error('Product name is required');
     const cleanCatInput = String(categoryId || '').trim();
@@ -4268,6 +4385,10 @@ export async function firestoreApiRequest<T = any>(rawPath: string, options: Req
       throw new Error('Product photo is too large. Please upload a smaller image.');
     }
     const cleanImageUrl = rawImageUrl || null;
+
+    const validLogicalLocIds = new Set(snap.locations.filter((l) => l.isActive !== false).map((l) => toLogicalId(l.id, uid)));
+    const normLoc = normalizeLocationApplicability({ locationScope, applicableLocationIds }, validLogicalLocIds);
+    const docLocIds = normLoc.applicableLocationIds.map((lid) => toDocId(lid, uid));
 
     const logicalId = crypto.randomUUID();
     const docId = toDocId(logicalId, uid);
@@ -4297,6 +4418,8 @@ export async function firestoreApiRequest<T = any>(rawPath: string, options: Req
         taxConfigId: cleanTaxId,
         expiryDate: cleanExpiry,
         isAvailable: true,
+        locationScope: normLoc.locationScope,
+        applicableLocationIds: docLocIds,
         variants: [],
         modifiers: [],
         recipeYieldQty: 1,
@@ -4308,7 +4431,12 @@ export async function firestoreApiRequest<T = any>(rawPath: string, options: Req
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, `products/${docId}`);
     }
-    await addAuditLog(uid, user.id, user.fullName, 'CREATE_PRODUCT', 'Product', logicalId, { name: cleanName, sku: cleanSku, basePrice: parsedPrice });
+    await addAuditLog(uid, user.id, user.fullName, 'CREATE_PRODUCT', 'Product', logicalId, {
+      name: cleanName,
+      sku: cleanSku,
+      basePrice: parsedPrice,
+      locationScope: normLoc.locationScope,
+    });
     invalidateWorkspaceCache();
     return { id: logicalId } as T;
   }
@@ -4383,6 +4511,8 @@ export async function firestoreApiRequest<T = any>(rawPath: string, options: Req
       taxConfigId,
       expiryDate,
       isAvailable,
+      locationScope,
+      applicableLocationIds,
       variants,
       modifiers,
     } = body || {};
@@ -4425,6 +4555,25 @@ export async function firestoreApiRequest<T = any>(rawPath: string, options: Req
       throw new Error('Product photo is too large. Please upload a smaller image.');
     }
 
+    const validLogicalLocIds = new Set(snap.locations.filter((l) => l.isActive !== false).map((l) => toLogicalId(l.id, uid)));
+    const existingLogicalLocIds = Array.isArray(existing.applicableLocationIds)
+      ? existing.applicableLocationIds.map((lid: string) => toLogicalId(lid, uid))
+      : [];
+    const normLoc =
+      locationScope !== undefined || applicableLocationIds !== undefined
+        ? normalizeLocationApplicability(
+            {
+              locationScope: locationScope ?? existing.locationScope,
+              applicableLocationIds: applicableLocationIds ?? existingLogicalLocIds,
+            },
+            validLogicalLocIds,
+          )
+        : normalizeLocationApplicability({
+            locationScope: existing.locationScope,
+            applicableLocationIds: existingLogicalLocIds,
+          });
+    const docLocIds = normLoc.applicableLocationIds.map((lid) => toDocId(lid, uid));
+
     try {
       await updateDoc(doc(db, 'products', docId), {
         sku: cleanSku,
@@ -4439,6 +4588,8 @@ export async function firestoreApiRequest<T = any>(rawPath: string, options: Req
         taxConfigId: taxConfigId ? toDocId(String(taxConfigId), uid) : existing.taxConfigId ?? toDocId('tax_ph_vat', uid),
         expiryDate: expiryDate !== undefined ? String(expiryDate).trim() || null : existing.expiryDate ?? null,
         isAvailable: isAvailable === undefined ? Boolean(existing.isAvailable) : Boolean(isAvailable),
+        locationScope: normLoc.locationScope,
+        applicableLocationIds: docLocIds,
         variants: mappedVariants,
         modifiers: mappedModifiers,
         updatedAt: serverTimestamp(),
@@ -4455,7 +4606,8 @@ export async function firestoreApiRequest<T = any>(rawPath: string, options: Req
   // 5. INVENTORY
   if (pathname === '/inventory' && method === 'GET') {
     assertPerm(user, PERMISSIONS.INVENTORY_VIEW);
-    const locFilter = qs.get('locationId') ? toDocId(qs.get('locationId')!, uid) : '';
+    const rawLocParam = (qs.get('locationId') || '').trim();
+    const locFilter = rawLocParam && rawLocParam !== 'ALL' ? toDocId(rawLocParam, uid) : '';
     const itemMap = new Map(snap.inventoryItems.map((i) => [i.id, i]));
     const locMap = new Map(snap.locations.map((l) => [l.id, l]));
 
@@ -4470,6 +4622,12 @@ export async function firestoreApiRequest<T = any>(rawPath: string, options: Req
           safetyStock: Number(i.minStockLevel || 0),
           reorderPoint: Number(i.reorderPoint || 0),
         });
+        const normLoc = normalizeLocationApplicability({
+          locationScope: i.locationScope,
+          applicableLocationIds: Array.isArray(i.applicableLocationIds)
+            ? i.applicableLocationIds.map((lid: string) => toLogicalId(lid, uid))
+            : [],
+        });
         return {
           id: toLogicalId(i.id, uid),
           sku: i.sku,
@@ -4483,6 +4641,9 @@ export async function firestoreApiRequest<T = any>(rawPath: string, options: Req
           reorder_point: i.reorderPoint,
           last_unit_cost: i.lastUnitCost,
           weighted_avg_cost: i.weightedAvgCost,
+          location_scope: normLoc.locationScope,
+          applicable_location_ids: normLoc.applicableLocationIds,
+          is_applicable_to_location: rawLocParam && rawLocParam !== 'ALL' ? isItemApplicableToLocation(normLoc, rawLocParam) : true,
           on_hand_qty: onHandQty,
           stock_value: stockValue,
           threshold_status: evalRes.status,
@@ -5011,7 +5172,18 @@ export async function firestoreApiRequest<T = any>(rawPath: string, options: Req
 
   if (pathname === '/inventory/items' && method === 'POST') {
     assertAnyPerm(user, PERMISSIONS.INVENTORY_ADJUST, PERMISSIONS.PRODUCT_MANAGE);
-    const { sku, name, itemType, baseUomId, costingMethod, minStockLevel, reorderPoint, lastUnitCost } = body || {};
+    const {
+      sku,
+      name,
+      itemType,
+      baseUomId,
+      costingMethod,
+      minStockLevel,
+      reorderPoint,
+      lastUnitCost,
+      locationScope,
+      applicableLocationIds,
+    } = body || {};
     const cleanName = String(name || '').trim();
     if (!cleanName) throw new Error('Ingredient name is required');
     if (!baseUomId) throw new Error('Base unit (UOM) is required');
@@ -5029,6 +5201,10 @@ export async function firestoreApiRequest<T = any>(rawPath: string, options: Req
     const safety = Math.max(0, Number(minStockLevel || 0));
     const reorder = Math.max(0, Number(reorderPoint || 0));
     const uom = (snap.meta?.uoms || []).find((u: any) => u.id === baseUomId);
+    const validLogicalLocIds = new Set(snap.locations.filter((l) => l.isActive !== false).map((l) => toLogicalId(l.id, uid)));
+    const normLoc = normalizeLocationApplicability({ locationScope, applicableLocationIds }, validLogicalLocIds);
+    const docLocIds = normLoc.applicableLocationIds.map((lid) => toDocId(lid, uid));
+
     const logicalId = crypto.randomUUID();
     const docId = toDocId(logicalId, uid);
     const createdItem = {
@@ -5044,6 +5220,8 @@ export async function firestoreApiRequest<T = any>(rawPath: string, options: Req
       reorderPoint: reorder,
       lastUnitCost: cost,
       weightedAvgCost: cost,
+      locationScope: normLoc.locationScope,
+      applicableLocationIds: docLocIds,
     };
 
     try {
@@ -5067,6 +5245,7 @@ export async function firestoreApiRequest<T = any>(rawPath: string, options: Req
       sku: cleanSku,
       safetyStock: safety,
       alertsCreated,
+      locationScope: normLoc.locationScope,
     });
     invalidateWorkspaceCache();
     return {
@@ -5081,6 +5260,8 @@ export async function firestoreApiRequest<T = any>(rawPath: string, options: Req
       reorder_point: reorder,
       last_unit_cost: cost,
       weighted_avg_cost: cost,
+      location_scope: normLoc.locationScope,
+      applicable_location_ids: normLoc.applicableLocationIds,
       alerts_created: alertsCreated,
     } as T;
   }
@@ -5092,7 +5273,18 @@ export async function firestoreApiRequest<T = any>(rawPath: string, options: Req
     const existing = snap.inventoryItems.find((i) => i.id === docId);
     if (!existing) throw new Error('Ingredient not found');
 
-    const { sku, name, itemType, baseUomId, costingMethod, minStockLevel, reorderPoint, lastUnitCost } = body || {};
+    const {
+      sku,
+      name,
+      itemType,
+      baseUomId,
+      costingMethod,
+      minStockLevel,
+      reorderPoint,
+      lastUnitCost,
+      locationScope,
+      applicableLocationIds,
+    } = body || {};
     const cleanName = String(name || '').trim();
     const cleanSku = String(sku || '').trim();
     if (!cleanName) throw new Error('Ingredient name is required');
@@ -5125,6 +5317,25 @@ export async function firestoreApiRequest<T = any>(rawPath: string, options: Req
     const nextReorder = Math.max(0, Number(reorderPoint ?? existing.reorderPoint ?? 0));
     const nextType = itemType || existing.itemType || 'RAW_MATERIAL';
 
+    const validLogicalLocIds = new Set(snap.locations.filter((l) => l.isActive !== false).map((l) => toLogicalId(l.id, uid)));
+    const existingLogicalLocIds = Array.isArray(existing.applicableLocationIds)
+      ? existing.applicableLocationIds.map((lid: string) => toLogicalId(lid, uid))
+      : [];
+    const normLoc =
+      locationScope !== undefined || applicableLocationIds !== undefined
+        ? normalizeLocationApplicability(
+            {
+              locationScope: locationScope ?? existing.locationScope,
+              applicableLocationIds: applicableLocationIds ?? existingLogicalLocIds,
+            },
+            validLogicalLocIds,
+          )
+        : normalizeLocationApplicability({
+            locationScope: existing.locationScope,
+            applicableLocationIds: existingLogicalLocIds,
+          });
+    const docLocIds = normLoc.applicableLocationIds.map((lid) => toDocId(lid, uid));
+
     try {
       await updateDoc(doc(db, 'inventory_items', docId), {
         sku: cleanSku,
@@ -5137,6 +5348,8 @@ export async function firestoreApiRequest<T = any>(rawPath: string, options: Req
         reorderPoint: nextReorder,
         lastUnitCost: cost,
         weightedAvgCost: nextWeightedAvg,
+        locationScope: normLoc.locationScope,
+        applicableLocationIds: docLocIds,
         updatedAt: serverTimestamp(),
       });
     } catch (err) {
@@ -5152,6 +5365,8 @@ export async function firestoreApiRequest<T = any>(rawPath: string, options: Req
       uomCode: uom?.code || existing.uomCode,
       minStockLevel: nextSafety,
       reorderPoint: nextReorder,
+      locationScope: normLoc.locationScope,
+      applicableLocationIds: docLocIds,
     };
 
     const activeLocs = snap.locations.filter((l) => l.isActive !== false);
@@ -5199,6 +5414,8 @@ export async function firestoreApiRequest<T = any>(rawPath: string, options: Req
       reorder_point: nextReorder,
       last_unit_cost: cost,
       weighted_avg_cost: nextWeightedAvg,
+      location_scope: normLoc.locationScope,
+      applicable_location_ids: normLoc.applicableLocationIds,
       alerts_created: alertsCreated,
     } as T;
   }
@@ -10157,6 +10374,76 @@ export async function firestoreApiRequest<T = any>(rawPath: string, options: Req
           reason: t.notes || '',
         })) as T;
     }
+    if (type === 'purchases') {
+      const supMap = new Map(snap.suppliers.map((s) => [s.id, s]));
+      const poInvoicesMap = new Map<string, any[]>();
+      for (const inv of snap.supplierInvoices) {
+        if (!inv.purchaseOrderId) continue;
+        const arr = poInvoicesMap.get(inv.purchaseOrderId) || [];
+        arr.push(inv);
+        poInvoicesMap.set(inv.purchaseOrderId, arr);
+      }
+      return snap.purchaseOrders
+        .filter((po) => (!locFilter || po.locationId === locFilter) && inRange(po.orderedAt))
+        .sort((a, b) => String(b.orderedAt).localeCompare(String(a.orderedAt)))
+        .map((po) => {
+          const linkedInvs = poInvoicesMap.get(po.id) || [];
+          const allLinkedPaid = linkedInvs.length > 0 && linkedInvs.every((inv) => inv.status === 'PAID');
+          const resolvedStatus = po.status === 'RECEIVED' && allLinkedPaid ? 'PAID' : po.status;
+          const lineItems = po.items || [];
+          const itemsSummary = lineItems
+            .map((pi: any) => {
+              const item = itemMap.get(pi.inventoryItemId);
+              const uom = item?.uomCode ? ` ${item.uomCode}` : '';
+              return `${item?.name || 'Item'} (${round2(Number(pi.orderedQty || 0))}${uom})`;
+            })
+            .join('; ');
+          return {
+            po_number: po.poNumber,
+            ordered_at: String(po.orderedAt || '').slice(0, 19),
+            location: locMap.get(po.locationId)?.name || '',
+            supplier: supMap.get(po.supplierId)?.name || '',
+            status: resolvedStatus,
+            items: itemsSummary,
+            ordered_qty: round2(lineItems.reduce((sum: number, pi: any) => sum + Number(pi.orderedQty || 0), 0)),
+            received_qty: round2(lineItems.reduce((sum: number, pi: any) => sum + Number(pi.receivedQty || 0), 0)),
+            total_amount: round2(Number(po.totalAmount || 0)),
+            expected_at: po.expectedAt ? String(po.expectedAt).slice(0, 10) : '',
+          };
+        }) as T;
+    }
+    if (type === 'stock_transfers') {
+      return snap.stockTransfers
+        .filter((trf) => {
+          const dt = trf.transferDate || tsToIso(trf.createdAt);
+          return (!locFilter || trf.fromLocationId === locFilter || trf.toLocationId === locFilter) && inRange(dt);
+        })
+        .sort((a, b) =>
+          String(b.transferDate || tsToIso(b.createdAt)).localeCompare(String(a.transferDate || tsToIso(a.createdAt))),
+        )
+        .flatMap((trf) => {
+          const dt = String(trf.transferDate || tsToIso(trf.createdAt)).slice(0, 19);
+          const base = {
+            transfer_number: trf.transferNumber,
+            transfer_date: dt,
+            from_location: locMap.get(trf.fromLocationId)?.name || '',
+            to_location: locMap.get(trf.toLocationId)?.name || '',
+          };
+          const lines = Array.isArray(trf.items) && trf.items.length > 0 ? trf.items : [null];
+          return lines.map((it: any) => {
+            const item = it ? itemMap.get(it.inventoryItemId) : null;
+            return {
+              ...base,
+              ingredient: item?.name || '',
+              qty: it ? round2(Number(it.quantity || 0)) : 0,
+              uom: item?.uomCode || '',
+              total_cost: it ? round2(Number(it.totalCost || 0)) : 0,
+              status: trf.status || 'RECEIVED',
+              notes: trf.notes || '',
+            };
+          });
+        }) as T;
+    }
     return [] as T;
   }
 
@@ -10977,6 +11264,119 @@ export async function firestoreApiRequest<T = any>(rawPath: string, options: Req
     });
     invalidateWorkspaceCache();
     return { ok: true, connectionMode: nextMode } as T;
+  }
+
+  if (pathname === '/settings/location-applicability' && method === 'GET') {
+    assertAnyPerm(
+      user,
+      PERMISSIONS.SETTINGS_ADMIN,
+      PERMISSIONS.PRODUCT_MANAGE,
+      PERMISSIONS.INVENTORY_ADJUST,
+      PERMISSIONS.INVENTORY_VIEW,
+    );
+    const locations = snap.locations
+      .filter((l) => l.isActive !== false)
+      .sort((a, b) => String(a.type).localeCompare(String(b.type)) || String(a.name).localeCompare(String(b.name)))
+      .map((l) => ({ id: toLogicalId(l.id, uid), code: l.code, name: l.name, type: l.type, is_active: 1 }));
+    const products = getProductCostingList(snap);
+    const inventoryItems = [...snap.inventoryItems]
+      .sort((a, b) => String(a.name).localeCompare(String(b.name)))
+      .map((i) => {
+        const normLoc = normalizeLocationApplicability({
+          locationScope: i.locationScope,
+          applicableLocationIds: Array.isArray(i.applicableLocationIds)
+            ? i.applicableLocationIds.map((lid: string) => toLogicalId(lid, uid))
+            : [],
+        });
+        return {
+          id: toLogicalId(i.id, uid),
+          sku: i.sku,
+          name: i.name,
+          item_type: i.itemType,
+          base_uom_id: i.baseUomId,
+          uom_code: i.uomCode,
+          costing_method: i.costingMethod,
+          min_stock_level: i.minStockLevel,
+          reorder_point: i.reorderPoint,
+          last_unit_cost: i.lastUnitCost,
+          weighted_avg_cost: i.weightedAvgCost,
+          location_scope: normLoc.locationScope,
+          applicable_location_ids: normLoc.applicableLocationIds,
+        };
+      });
+    return { locations, products, inventoryItems } as T;
+  }
+
+  if (pathname === '/settings/location-applicability' && method === 'PUT') {
+    assertAnyPerm(user, PERMISSIONS.SETTINGS_ADMIN, PERMISSIONS.PRODUCT_MANAGE, PERMISSIONS.INVENTORY_ADJUST);
+    const rawUpdates = Array.isArray(body?.updates) ? body.updates : [];
+    if (rawUpdates.length === 0) {
+      throw new Error('Provide at least one product or ingredient location update');
+    }
+
+    const hasProdUpdate = rawUpdates.some((u: any) => String(u?.targetType || '').toUpperCase() === 'PRODUCT');
+    const hasIngUpdate = rawUpdates.some((u: any) => String(u?.targetType || '').toUpperCase() === 'INGREDIENT');
+    if (hasProdUpdate) {
+      assertAnyPerm(user, PERMISSIONS.PRODUCT_MANAGE, PERMISSIONS.SETTINGS_ADMIN);
+    }
+    if (hasIngUpdate) {
+      assertAnyPerm(user, PERMISSIONS.INVENTORY_ADJUST, PERMISSIONS.PRODUCT_MANAGE, PERMISSIONS.SETTINGS_ADMIN);
+    }
+
+    const validLogicalLocIds = new Set(snap.locations.filter((l) => l.isActive !== false).map((l) => toLogicalId(l.id, uid)));
+    const prodSet = new Set(snap.products.map((p) => p.id));
+    const ingSet = new Set(snap.inventoryItems.map((i) => i.id));
+
+    const ops: Array<{ collectionName: 'products' | 'inventory_items'; docId: string; locationScope: 'ALL' | 'SPECIFIC'; applicableLocationIds: string[] }> = [];
+    let updatedProducts = 0;
+    let updatedIngredients = 0;
+
+    for (const u of rawUpdates) {
+      const targetType = String(u?.targetType || '').trim().toUpperCase();
+      const logicalId = String(u?.id || '').trim();
+      if (!logicalId) continue;
+      const docId = toDocId(logicalId, uid);
+      const normLoc = normalizeLocationApplicability(
+        {
+          locationScope: u?.locationScope,
+          applicableLocationIds: u?.applicableLocationIds,
+        },
+        validLogicalLocIds,
+      );
+      const docLocIds = normLoc.applicableLocationIds.map((lid) => toDocId(lid, uid));
+
+      if (targetType === 'PRODUCT' && prodSet.has(docId)) {
+        ops.push({ collectionName: 'products', docId, locationScope: normLoc.locationScope, applicableLocationIds: docLocIds });
+        updatedProducts += 1;
+      } else if (targetType === 'INGREDIENT' && ingSet.has(docId)) {
+        ops.push({ collectionName: 'inventory_items', docId, locationScope: normLoc.locationScope, applicableLocationIds: docLocIds });
+        updatedIngredients += 1;
+      }
+    }
+
+    for (let i = 0; i < ops.length; i += 400) {
+      const chunk = ops.slice(i, i + 400);
+      const batch = writeBatch(db);
+      for (const op of chunk) {
+        batch.update(doc(db, op.collectionName, op.docId), {
+          locationScope: op.locationScope,
+          applicableLocationIds: op.applicableLocationIds,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      try {
+        await batch.commit();
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, 'settings/location-applicability');
+      }
+    }
+
+    await addAuditLog(uid, user.id, user.fullName, 'UPDATE_LOCATION_APPLICABILITY', 'LocationCatalogRule', 'batch', {
+      updatedProducts,
+      updatedIngredients,
+    });
+    invalidateWorkspaceCache();
+    return { ok: true, updatedProducts, updatedIngredients } as T;
   }
 
   throw new Error(`Unsupported operation: ${method} ${pathname}`);

@@ -167,6 +167,8 @@ export function initSchema() {
       weighted_avg_cost REAL NOT NULL DEFAULT 0,
       unit_of_measure TEXT,
       cost_per_unit REAL,
+      location_scope TEXT NOT NULL DEFAULT 'ALL',
+      applicable_location_ids_json TEXT NOT NULL DEFAULT '[]',
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
@@ -247,7 +249,9 @@ export function initSchema() {
       target_food_cost_pct REAL NOT NULL DEFAULT 35,
       tax_config_id TEXT REFERENCES tax_configs(id),
       expiry_date TEXT,
-      is_available INTEGER NOT NULL DEFAULT 1
+      is_available INTEGER NOT NULL DEFAULT 1,
+      location_scope TEXT NOT NULL DEFAULT 'ALL',
+      applicable_location_ids_json TEXT NOT NULL DEFAULT '[]'
     );
 
     CREATE TABLE IF NOT EXISTS product_variants (
@@ -679,6 +683,10 @@ export function initSchema() {
   ensureColumn('sale_items', 'discount_id_number', 'TEXT');
   ensureColumn('sale_items', 'discount_amount', 'REAL NOT NULL DEFAULT 0');
   ensureColumn('sale_items', 'net_line_total', 'REAL');
+  ensureColumn('products', 'location_scope', "TEXT NOT NULL DEFAULT 'ALL'");
+  ensureColumn('products', 'applicable_location_ids_json', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn('inventory_items', 'location_scope', "TEXT NOT NULL DEFAULT 'ALL'");
+  ensureColumn('inventory_items', 'applicable_location_ids_json', "TEXT NOT NULL DEFAULT '[]'");
 
   db.exec(`
     INSERT OR IGNORE INTO terminal_presence (id, location_id, hardware_uuid, terminal_name, current_user_name, current_role_name, ip_address, terminal_status, latency_ms, last_seen_at)

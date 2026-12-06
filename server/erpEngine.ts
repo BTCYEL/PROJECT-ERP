@@ -5,6 +5,7 @@ import { buildWeeklyFoodCostSeries } from '../src/lib/financeCharts.ts';
 import { buildPredictiveProcurementPlan, SupplierQuoteOption } from '../src/lib/predictiveProcurement.ts';
 import { getDiscountPresetMeta, isDiscountEligibleCategory } from '../src/lib/posDiscount.ts';
 import { allocatePaymentsForLedger } from '../src/lib/splitPayment.ts';
+import { normalizeLocationApplicability } from '../src/lib/locationApplicability.ts';
 
 const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
 const round4 = (n: number) => Math.round((n + Number.EPSILON) * 10000) / 10000;
@@ -319,7 +320,7 @@ export function getProductCostingList() {
     if (recipe) {
       ingredients = db
         .prepare(`
-          SELECT ri.*, ii.name AS item_name, ii.base_uom_id, ii.costing_method, ii.last_unit_cost, ii.weighted_avg_cost, u.code AS uom_code
+          SELECT ri.*, ii.name AS item_name, ii.item_type, ii.base_uom_id, ii.costing_method, ii.last_unit_cost, ii.weighted_avg_cost, u.code AS uom_code
           FROM recipe_ingredients ri
           JOIN inventory_items ii ON ii.id = ri.inventory_item_id
           JOIN uoms u ON u.id = ri.uom_id
@@ -343,8 +344,12 @@ export function getProductCostingList() {
     const foodCostPct = p.base_price > 0 ? round2((ingredientCost / p.base_price) * 100) : 0;
     const marginPct = p.base_price > 0 ? round2((grossProfit / p.base_price) * 100) : 0;
 
+    const normLoc = normalizeLocationApplicability(p);
+
     return {
       ...p,
+      location_scope: normLoc.locationScope,
+      applicable_location_ids: normLoc.applicableLocationIds,
       variants,
       modifiers,
       recipe: recipe ? { ...recipe, ingredients } : null,

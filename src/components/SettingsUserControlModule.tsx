@@ -29,6 +29,7 @@ import {
   CheckCircle2,
   AlertCircle,
   Cloud,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { ThemeToggle } from './ThemeToggle.tsx';
 import { apiFetch } from '../lib/api.ts';
@@ -71,13 +72,16 @@ import {
   verifyTerminalAccessKey,
 } from '../lib/terminalAuth.ts';
 import { isSuperAdminRole, WorkspaceConnectionMode } from '../lib/workspaceConnection.ts';
-import { AuthUser } from '../types/erp.ts';
+import { AuthUser, PERMISSIONS } from '../types/erp.ts';
+import { CatalogLocationSettingsPanel } from './CatalogLocationSettingsPanel.tsx';
 
 interface Props {
   currentUser: AuthUser;
   onProfileUpdated: () => Promise<void>;
   terminalStatus?: TerminalServerStatus | null;
   onTerminalStateChanged?: (retrySilentAuth?: boolean) => Promise<void> | void;
+  quickAction?: { action: string; nonce: number } | null;
+  onQuickActionHandled?: () => void;
 }
 
 interface RegisteredDeviceRow {
@@ -171,6 +175,8 @@ export function SettingsUserControlModule({
   onProfileUpdated,
   terminalStatus: propTerminalStatus = null,
   onTerminalStateChanged,
+  quickAction,
+  onQuickActionHandled,
 }: Props) {
   const isSuperAdmin = isSuperAdminRole(currentUser.roleCode);
   const canManageUsers = currentUser.roleCode === 'SUPER_ADMIN' || currentUser.roleCode === 'BUSINESS_OWNER';
@@ -178,9 +184,16 @@ export function SettingsUserControlModule({
     canManageUsers ||
     currentUser.roleCode === 'OPERATIONS_MANAGER' ||
     currentUser.roleCode === 'FOOD_TRUCK_MANAGER';
-  const [activeSection, setActiveSection] = useState<'users' | 'devices' | 'workspace'>(() =>
-    canManageUsers ? 'users' : 'devices',
-  );
+  const canManageCatalogLocations =
+    canManageAllDevices ||
+    currentUser.permissions.includes(PERMISSIONS.PRODUCT_MANAGE) ||
+    currentUser.permissions.includes(PERMISSIONS.INVENTORY_ADJUST);
+  const [activeSection, setActiveSection] = useState<'users' | 'devices' | 'catalog' | 'workspace'>(() => {
+    if (quickAction?.action === 'catalog-locations' && canManageCatalogLocations) return 'catalog';
+    if (canManageUsers) return 'users';
+    if (canManageCatalogLocations && !currentUser.permissions.includes(PERMISSIONS.POS_SELL)) return 'catalog';
+    return 'devices';
+  });
 
   const [data, setData] = useState<{ users: any[]; roles: any[]; locations: any[] } | null>(null);
   const [devicesData, setDevicesData] = useState<{ devices: RegisteredDeviceRow[]; locations: any[] } | null>(null);
@@ -332,6 +345,14 @@ export function SettingsUserControlModule({
     void load();
   }, [load]);
 
+  useEffect(() => {
+    if (!quickAction) return;
+    if (quickAction.action === 'catalog-locations' && canManageCatalogLocations) {
+      setActiveSection('catalog');
+      onQuickActionHandled?.();
+    }
+  }, [quickAction, canManageCatalogLocations, onQuickActionHandled]);
+
   const currentDeviceRecord = useMemo(
     () => devicesData?.devices.find((d) => d.hardware_uuid === currentHardwareUuid) || null,
     [devicesData, currentHardwareUuid],
@@ -409,10 +430,10 @@ export function SettingsUserControlModule({
     [devicesData, data],
   );
 
-  if (err && ((canManageUsers && !data && !devicesData) || (!canManageUsers && !devicesData))) {
+  if (err && ((canManageUsers && !data && !devicesData) || (!canManageUsers && !devicesData)) && activeSection !== 'catalog') {
     return <div className="p-4 rounded-lg border border-red-200 dark:border-red-800/80 bg-red-50 dark:bg-red-950/50 text-xs text-red-700 dark:text-red-300 font-medium">{err}</div>;
   }
-  if ((canManageUsers && !data && activeSection === 'users') || !devicesData) {
+  if (((canManageUsers && !data && activeSection === 'users') || (!devicesData && activeSection === 'devices'))) {
     return <div className="h-64 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 animate-pulse" />;
   }
 
@@ -1309,6 +1330,11 @@ export function SettingsUserControlModule({
                 <Shield className="w-5 h-5 text-slate-700 dark:text-slate-200" />
                 User Control &amp; Role Permissions
               </>
+            ) : activeSection === 'catalog' && canManageCatalogLocations ? (
+              <>
+                <SlidersHorizontal className="w-5 h-5 text-slate-700 dark:text-slate-200" />
+                Product &amp; Ingredient Location Rules
+              </>
             ) : activeSection === 'workspace' && isSuperAdmin ? (
               <>
                 <Cloud className="w-5 h-5 text-slate-700 dark:text-slate-200" />
@@ -1324,30 +1350,34 @@ export function SettingsUserControlModule({
           <p className="text-sm text-slate-500 dark:text-slate-400">
             {activeSection === 'users'
               ? 'Exclusive to Company Owner & Super Admin · Manage login credentials, Operator Shift PINs, lockouts, and role avatars'
-              : activeSection === 'workspace' && isSuperAdmin
-                ? 'Exclusive to System User Super Admin · Choose whether new devices auto-connect or require manual pairing'
-                : canManageAllDevices
-                  ? 'Link POS tablets by hardware UUID and scan/map networked ESC/POS thermal receipt printers'
-                  : 'Scan your local network and map a networked ESC/POS thermal receipt printer to this POS terminal'}
+              : activeSection === 'catalog' && canManageCatalogLocations
+                ? 'Configure which menu products and inventory ingredients apply to each food truck or commissary'
+                : activeSection === 'workspace' && isSuperAdmin
+                  ? 'Exclusive to System User Super Admin · Choose whether new devices auto-connect or require manual pairing'
+                  : canManageAllDevices
+                    ? 'Link POS tablets by hardware UUID and scan/map networked ESC/POS thermal receipt printers'
+                    : 'Scan your local network and map a networked ESC/POS thermal receipt printer to this POS terminal'}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {canManageUsers && (
+          {(canManageUsers || canManageCatalogLocations || isSuperAdmin) && (
             <div className="inline-flex flex-wrap rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1 gap-1">
-              <button
-                type="button"
-                onClick={() => {
-                  setErr('');
-                  setMsg('');
-                  setActiveSection('users');
-                }}
-                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
-                  activeSection === 'users' ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-950' : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-                }`}
-              >
-                <Shield className="w-3.5 h-3.5" /> System Users ({usersList.length})
-              </button>
+              {canManageUsers && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setErr('');
+                    setMsg('');
+                    setActiveSection('users');
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                    activeSection === 'users' ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-950' : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  <Shield className="w-3.5 h-3.5" /> System Users ({usersList.length})
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
@@ -1361,6 +1391,21 @@ export function SettingsUserControlModule({
               >
                 <Tablet className="w-3.5 h-3.5" /> Devices &amp; Printers ({devicesList.length})
               </button>
+              {canManageCatalogLocations && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setErr('');
+                    setMsg('');
+                    setActiveSection('catalog');
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                    activeSection === 'catalog' ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-950' : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5" /> Product &amp; Ingredient Locations
+                </button>
+              )}
               {isSuperAdmin && (
                 <button
                   type="button"
@@ -2481,6 +2526,10 @@ export function SettingsUserControlModule({
             </>
           )}
         </>
+      )}
+
+      {activeSection === 'catalog' && canManageCatalogLocations && (
+        <CatalogLocationSettingsPanel currentUser={currentUser} />
       )}
 
       {activeSection === 'workspace' && isSuperAdmin && (

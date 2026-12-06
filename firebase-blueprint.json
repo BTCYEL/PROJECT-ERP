@@ -101,6 +101,8 @@
         "taxConfigId": { "type": "string", "maxLength": 128 },
         "expiryDate": { "type": "string", "maxLength": 40 },
         "isAvailable": { "type": "boolean" },
+        "locationScope": { "type": "string", "enum": ["ALL", "SPECIFIC"], "description": "Whether product applies to all truck/site locations or specific ones" },
+        "applicableLocationIds": { "type": "array", "description": "Bounded list of location IDs where product applies when locationScope is SPECIFIC" },
         "variants": { "type": "array", "description": "Bounded list of size variants" },
         "modifiers": { "type": "array", "description": "Bounded list of add-on modifiers" },
         "recipeYieldQty": { "type": "number" },
@@ -128,6 +130,8 @@
         "reorderPoint": { "type": "number" },
         "lastUnitCost": { "type": "number" },
         "weightedAvgCost": { "type": "number" },
+        "locationScope": { "type": "string", "enum": ["ALL", "SPECIFIC"], "description": "Whether ingredient applies to all truck/site locations or specific ones" },
+        "applicableLocationIds": { "type": "array", "description": "Bounded list of location IDs where ingredient applies when locationScope is SPECIFIC" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

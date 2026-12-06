@@ -8,6 +8,7 @@ import path from 'path';
 import { GoogleGenAI } from '@google/genai';
 import { db } from './db.ts';
 import {
+  convertQty,
   createNotification,
   deductStockTx,
   getDashboardSummary,
@@ -30,6 +31,10 @@ import {
   normalizeWorkspaceConnectionMode,
   WorkspaceConnectionMode,
 } from '../src/lib/workspaceConnection.ts';
+import {
+  isItemApplicableToLocation,
+  normalizeLocationApplicability,
+} from '../src/lib/locationApplicability.ts';
 
 declare global {
   namespace Express {
@@ -1743,9 +1748,92 @@ apiRouter.get('/dashboard/summary', requirePerm(PERMISSIONS.DASHBOARD_VIEW), (re
 // ==========================================
 // 3. POS, OFFLINE SYNC & KITCHEN DISPLAY (KDS)
 // ==========================================
-apiRouter.get('/pos/catalog', requirePerm(PERMISSIONS.POS_SELL), (_req, res) => {
+apiRouter.get('/pos/catalog', requirePerm(PERMISSIONS.POS_SELL), (req, res) => {
+  const locationId = typeof req.query.locationId === 'string' ? req.query.locationId.trim() : '';
+  const hasLocFilter = Boolean(locationId && locationId !== 'ALL');
+  const batchRows = (
+    hasLocFilter
+      ? db
+          .prepare('SELECT inventory_item_id, COALESCE(SUM(remaining_qty), 0) AS qty FROM stock_batches WHERE location_id = ? GROUP BY inventory_item_id')
+          .all(locationId)
+      : db
+          .prepare('SELECT inventory_item_id, COALESCE(SUM(remaining_qty), 0) AS qty FROM stock_batches GROUP BY inventory_item_id')
+          .all()
+  ) as Array<{ inventory_item_id: string; qty: number }>;
+  const onHandMap = new Map(batchRows.map((r) => [r.inventory_item_id, Number(r.qty || 0)]));
+  const fgRows = db
+    .prepare(`
+      SELECT ii.id, ii.name, LOWER(TRIM(ii.sku)) AS sku_key, LOWER(TRIM(ii.name)) AS name_key, u.code AS uom_code
+      FROM inventory_items ii
+      LEFT JOIN uoms u ON u.id = ii.base_uom_id
+      WHERE ii.item_type = 'FINISHED_GOOD'
+    `)
+    .all() as Array<{ id: string; name: string; sku_key: string; name_key: string; uom_code: string | null }>;
+  const fgById = new Map(fgRows.map((r) => [r.id, r]));
+  const fgBySku = new Map(fgRows.filter((r) => r.sku_key).map((r) => [r.sku_key, r]));
+  const fgByName = new Map(fgRows.filter((r) => r.name_key).map((r) => [r.name_key, r]));
+  const round2Num = (n: number) => Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100;
+
   const categories = db.prepare('SELECT * FROM categories ORDER BY sort_order ASC').all() as any[];
-  const products = getProductCostingList().filter((p) => p.is_available === 1);
+  const products = getProductCostingList()
+    .filter(
+      (p) =>
+        p.is_available === 1 &&
+        (!hasLocFilter || isItemApplicableToLocation(p, locationId)),
+    )
+    .map((p) => {
+      const fgIngredients = (p.recipe?.ingredients || []).filter(
+        (ing: any) => String(ing.item_type || 'RAW_MATERIAL') === 'FINISHED_GOOD',
+      );
+      let onHandServings: number | null = null;
+      let finishedGoodQty: number | null = null;
+      let finishedGoodUom: string | null = null;
+      let finishedGoodName: string | null = null;
+
+      if (fgIngredients.length > 0) {
+        let minServings = Infinity;
+        const yieldQty = Number(p.recipe?.yield_qty || 1) || 1;
+        for (const ing of fgIngredients) {
+          const effQty = (Number(ing.quantity || 0) * (1 + Number(ing.waste_factor_pct || 0) / 100)) / yieldQty;
+          let reqBaseQty = effQty;
+          try {
+            reqBaseQty = convertQty(effQty, ing.uom_id, ing.base_uom_id);
+          } catch {
+            reqBaseQty = effQty;
+          }
+          if (reqBaseQty > 0) {
+            const onHandQty = Math.max(0, onHandMap.get(ing.inventory_item_id) || 0);
+            const possible = Math.max(0, Math.floor(onHandQty / reqBaseQty + 1e-6));
+            if (possible < minServings) {
+              minServings = possible;
+              const fgMeta = fgById.get(ing.inventory_item_id);
+              finishedGoodQty = round2Num(onHandQty);
+              finishedGoodUom = fgMeta?.uom_code || ing.uom_code || null;
+              finishedGoodName = fgMeta?.name || ing.item_name || null;
+            }
+          }
+        }
+        onHandServings = Number.isFinite(minServings) ? minServings : null;
+      } else {
+        const matchedFg =
+          fgBySku.get(String(p.sku || '').trim().toLowerCase()) ||
+          fgByName.get(String(p.name || '').trim().toLowerCase());
+        if (matchedFg) {
+          const onHandQty = Math.max(0, onHandMap.get(matchedFg.id) || 0);
+          onHandServings = Math.max(0, Math.floor(onHandQty + 1e-6));
+          finishedGoodQty = round2Num(onHandQty);
+          finishedGoodUom = matchedFg.uom_code || null;
+          finishedGoodName = matchedFg.name || null;
+        }
+      }
+      return {
+        ...p,
+        on_hand_servings: onHandServings,
+        finished_good_qty: finishedGoodQty,
+        finished_good_uom: finishedGoodUom,
+        finished_good_name: finishedGoodName,
+      };
+    });
   const customers = db.prepare('SELECT id, full_name, phone, loyalty_points, tier FROM customers ORDER BY full_name ASC').all();
   res.json({ categories, products, customers });
 });
@@ -1923,10 +2011,19 @@ apiRouter.patch('/kds/orders/:id', requirePerm(PERMISSIONS.KDS_MANAGE), (req, re
 // 4. PRODUCTS, MENUS & BOM RECIPES
 // ==========================================
 apiRouter.get('/products', requirePerm(PERMISSIONS.PRODUCT_MANAGE), (_req, res) => {
+  const rawInvItems = db.prepare('SELECT i.*, u.code AS uom_code FROM inventory_items i JOIN uoms u ON u.id = i.base_uom_id ORDER BY i.name ASC').all() as any[];
+  const inventoryItems = rawInvItems.map((item) => {
+    const normLoc = normalizeLocationApplicability(item);
+    return {
+      ...item,
+      location_scope: normLoc.locationScope,
+      applicable_location_ids: normLoc.applicableLocationIds,
+    };
+  });
   res.json({
     products: getProductCostingList(),
     categories: db.prepare('SELECT * FROM categories ORDER BY sort_order ASC, name ASC').all(),
-    inventoryItems: db.prepare('SELECT i.*, u.code AS uom_code FROM inventory_items i JOIN uoms u ON u.id = i.base_uom_id ORDER BY i.name ASC').all(),
+    inventoryItems,
     uoms: db.prepare('SELECT * FROM uoms').all(),
     taxConfigs: db.prepare('SELECT * FROM tax_configs').all(),
   });
@@ -1973,7 +2070,21 @@ apiRouter.put('/categories/:id', requirePerm(PERMISSIONS.PRODUCT_MANAGE), (req, 
 
 apiRouter.post('/products', requirePerm(PERMISSIONS.PRODUCT_MANAGE), (req, res) => {
   try {
-    const { sku, name, description, categoryId, basePrice, packagingCost, directLaborCost, targetFoodCostPct, taxConfigId, expiryDate, ingredients } = req.body || {};
+    const {
+      sku,
+      name,
+      description,
+      categoryId,
+      basePrice,
+      packagingCost,
+      directLaborCost,
+      targetFoodCostPct,
+      taxConfigId,
+      expiryDate,
+      ingredients,
+      locationScope,
+      applicableLocationIds,
+    } = req.body || {};
     const cleanName = String(name || '').trim();
     if (!cleanName) throw new Error('Product name is required');
     const cleanCategoryId = String(categoryId || '').trim();
@@ -1988,13 +2099,17 @@ apiRouter.post('/products', requirePerm(PERMISSIONS.PRODUCT_MANAGE), (req, res) 
     const dupSku = db.prepare('SELECT id FROM products WHERE lower(sku) = lower(?)').get(cleanSku);
     if (dupSku) throw new Error(`SKU "${cleanSku}" is already used by another product`);
 
+    const activeLocRows = db.prepare('SELECT id FROM locations WHERE is_active = 1').all() as Array<{ id: string }>;
+    const validLocIds = new Set(activeLocRows.map((l) => l.id));
+    const normLoc = normalizeLocationApplicability({ locationScope, applicableLocationIds }, validLocIds);
+
     const prodId = randomUUID();
     const recId = randomUUID();
     const cleanExpiry = expiryDate ? String(expiryDate).trim() || null : null;
     db.transaction(() => {
       db.prepare(`
-        INSERT INTO products (id, sku, name, description, category_id, base_price, packaging_cost, direct_labor_cost, target_food_cost_pct, tax_config_id, expiry_date)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO products (id, sku, name, description, category_id, base_price, packaging_cost, direct_labor_cost, target_food_cost_pct, tax_config_id, expiry_date, location_scope, applicable_location_ids_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         prodId,
         cleanSku,
@@ -2007,6 +2122,8 @@ apiRouter.post('/products', requirePerm(PERMISSIONS.PRODUCT_MANAGE), (req, res) 
         Number(targetFoodCostPct || 35),
         taxConfigId || 'tax_ph_vat',
         cleanExpiry,
+        normLoc.locationScope,
+        JSON.stringify(normLoc.applicableLocationIds),
       );
 
       db.prepare('INSERT INTO recipes (id, product_id, yield_qty) VALUES (?, ?, 1)').run(recId, prodId);
@@ -2015,7 +2132,7 @@ apiRouter.post('/products', requirePerm(PERMISSIONS.PRODUCT_MANAGE), (req, res) 
         insIng.run(randomUUID(), recId, ing.inventoryItemId, Number(ing.quantity), ing.uomId, Number(ing.wasteFactorPct || 0));
       }
     })();
-    writeAuditLog(req.authUser!.id, req.authUser!.fullName, 'CREATE_PRODUCT', 'Product', prodId, { name: cleanName, sku: cleanSku, basePrice: parsedPrice, expiryDate: cleanExpiry });
+    writeAuditLog(req.authUser!.id, req.authUser!.fullName, 'CREATE_PRODUCT', 'Product', prodId, { name: cleanName, sku: cleanSku, basePrice: parsedPrice, expiryDate: cleanExpiry, locationScope: normLoc.locationScope });
     res.status(201).json({ id: prodId });
   } catch (err: any) {
     res.status(400).json({ error: err.message });
@@ -2044,6 +2161,8 @@ apiRouter.put('/products/:id', requirePerm(PERMISSIONS.PRODUCT_MANAGE), (req, re
       taxConfigId,
       expiryDate,
       isAvailable,
+      locationScope,
+      applicableLocationIds,
       variants,
       modifiers,
     } = req.body || {};
@@ -2057,12 +2176,26 @@ apiRouter.put('/products/:id', requirePerm(PERMISSIONS.PRODUCT_MANAGE), (req, re
     const dupSku = db.prepare('SELECT id FROM products WHERE lower(sku) = lower(?) AND id != ?').get(cleanSku, productId);
     if (dupSku) throw new Error(`SKU "${cleanSku}" is already used by another product`);
 
+    const activeLocRows = db.prepare('SELECT id FROM locations WHERE is_active = 1').all() as Array<{ id: string }>;
+    const validLocIds = new Set(activeLocRows.map((l) => l.id));
+    const normLoc =
+      locationScope !== undefined || applicableLocationIds !== undefined
+        ? normalizeLocationApplicability(
+            {
+              locationScope: locationScope ?? existing.location_scope,
+              applicableLocationIds: applicableLocationIds ?? existing.applicable_location_ids_json,
+            },
+            validLocIds,
+          )
+        : normalizeLocationApplicability(existing);
+
     db.transaction(() => {
       db.prepare(`
         UPDATE products
         SET sku = ?, name = ?, description = ?, image_url = ?, category_id = ?,
             base_price = ?, packaging_cost = ?, direct_labor_cost = ?,
-            target_food_cost_pct = ?, tax_config_id = ?, expiry_date = ?, is_available = ?
+            target_food_cost_pct = ?, tax_config_id = ?, expiry_date = ?, is_available = ?,
+            location_scope = ?, applicable_location_ids_json = ?
         WHERE id = ?
       `).run(
         cleanSku,
@@ -2077,6 +2210,8 @@ apiRouter.put('/products/:id', requirePerm(PERMISSIONS.PRODUCT_MANAGE), (req, re
         taxConfigId || existing.tax_config_id || 'tax_ph_vat',
         expiryDate !== undefined ? (String(expiryDate).trim() || null) : existing.expiry_date,
         isAvailable === undefined ? existing.is_available : isAvailable ? 1 : 0,
+        normLoc.locationScope,
+        JSON.stringify(normLoc.applicableLocationIds),
         productId,
       );
 
@@ -2195,8 +2330,12 @@ apiRouter.get('/inventory', requirePerm(PERMISSIONS.INVENTORY_VIEW), (req, res) 
       safetyStock: Number(item.min_stock_level || 0),
       reorderPoint: Number(item.reorder_point || 0),
     });
+    const normLoc = normalizeLocationApplicability(item);
     return {
       ...item,
+      location_scope: normLoc.locationScope,
+      applicable_location_ids: normLoc.applicableLocationIds,
+      is_applicable_to_location: locationId ? isItemApplicableToLocation(normLoc, locationId) : true,
       safety_stock_level: evalRes.safetyStock,
       threshold_status: evalRes.status,
       safety_deficit: evalRes.status === 'BELOW_SAFETY' ? evalRes.deficitQty : 0,
@@ -2550,7 +2689,18 @@ apiRouter.post('/inventory/predictive-procurement/auto-po', requirePerm(PERMISSI
 
 apiRouter.post('/inventory/items', requireAnyPerm(PERMISSIONS.INVENTORY_ADJUST, PERMISSIONS.PRODUCT_MANAGE), (req, res) => {
   try {
-    const { sku, name, itemType, baseUomId, costingMethod, minStockLevel, reorderPoint, lastUnitCost } = req.body || {};
+    const {
+      sku,
+      name,
+      itemType,
+      baseUomId,
+      costingMethod,
+      minStockLevel,
+      reorderPoint,
+      lastUnitCost,
+      locationScope,
+      applicableLocationIds,
+    } = req.body || {};
     const cleanName = String(name || '').trim();
     if (!cleanName) throw new Error('Ingredient name is required');
     if (!baseUomId) throw new Error('Base unit (UOM) is required');
@@ -2567,10 +2717,14 @@ apiRouter.post('/inventory/items', requireAnyPerm(PERMISSIONS.INVENTORY_ADJUST, 
     const safety = Math.max(0, Number(minStockLevel || 0));
     const reorder = Math.max(0, Number(reorderPoint || 0));
 
+    const activeLocRows = db.prepare('SELECT id FROM locations WHERE is_active = 1').all() as Array<{ id: string }>;
+    const validLocIds = new Set(activeLocRows.map((l) => l.id));
+    const normLoc = normalizeLocationApplicability({ locationScope, applicableLocationIds }, validLocIds);
+
     const id = randomUUID();
     db.prepare(`
-      INSERT INTO inventory_items (id, sku, name, item_type, base_uom_id, costing_method, min_stock_level, reorder_point, last_unit_cost, weighted_avg_cost)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO inventory_items (id, sku, name, item_type, base_uom_id, costing_method, min_stock_level, reorder_point, last_unit_cost, weighted_avg_cost, location_scope, applicable_location_ids_json)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
       cleanSku,
@@ -2582,6 +2736,8 @@ apiRouter.post('/inventory/items', requireAnyPerm(PERMISSIONS.INVENTORY_ADJUST, 
       reorder,
       cost,
       cost,
+      normLoc.locationScope,
+      JSON.stringify(normLoc.applicableLocationIds),
     );
 
     const created = db
@@ -2599,8 +2755,14 @@ apiRouter.post('/inventory/items', requireAnyPerm(PERMISSIONS.INVENTORY_ADJUST, 
       sku: cleanSku,
       safetyStock: safety,
       alertsCreated,
+      locationScope: normLoc.locationScope,
     });
-    res.status(201).json({ ...created, alerts_created: alertsCreated });
+    res.status(201).json({
+      ...created,
+      location_scope: normLoc.locationScope,
+      applicable_location_ids: normLoc.applicableLocationIds,
+      alerts_created: alertsCreated,
+    });
   } catch (err: any) {
     res.status(400).json({ error: err.message });
   }
@@ -2615,7 +2777,18 @@ apiRouter.put('/inventory/items/:id', requireAnyPerm(PERMISSIONS.INVENTORY_ADJUS
       return;
     }
 
-    const { sku, name, itemType, baseUomId, costingMethod, minStockLevel, reorderPoint, lastUnitCost } = req.body || {};
+    const {
+      sku,
+      name,
+      itemType,
+      baseUomId,
+      costingMethod,
+      minStockLevel,
+      reorderPoint,
+      lastUnitCost,
+      locationScope,
+      applicableLocationIds,
+    } = req.body || {};
     const cleanName = String(name || '').trim();
     const cleanSku = String(sku || '').trim();
     if (!cleanName) throw new Error('Ingredient name is required');
@@ -2645,10 +2818,24 @@ apiRouter.put('/inventory/items/:id', requireAnyPerm(PERMISSIONS.INVENTORY_ADJUS
     const nextSafety = Math.max(0, Number(minStockLevel ?? existing.min_stock_level ?? 0));
     const nextReorder = Math.max(0, Number(reorderPoint ?? existing.reorder_point ?? 0));
 
+    const activeLocRows = db.prepare('SELECT id FROM locations WHERE is_active = 1').all() as Array<{ id: string }>;
+    const validLocIds = new Set(activeLocRows.map((l) => l.id));
+    const normLoc =
+      locationScope !== undefined || applicableLocationIds !== undefined
+        ? normalizeLocationApplicability(
+            {
+              locationScope: locationScope ?? existing.location_scope,
+              applicableLocationIds: applicableLocationIds ?? existing.applicable_location_ids_json,
+            },
+            validLocIds,
+          )
+        : normalizeLocationApplicability(existing);
+
     db.prepare(`
       UPDATE inventory_items
       SET sku = ?, name = ?, item_type = ?, base_uom_id = ?, costing_method = ?,
-          min_stock_level = ?, reorder_point = ?, last_unit_cost = ?, weighted_avg_cost = ?
+          min_stock_level = ?, reorder_point = ?, last_unit_cost = ?, weighted_avg_cost = ?,
+          location_scope = ?, applicable_location_ids_json = ?
       WHERE id = ?
     `).run(
       cleanSku,
@@ -2660,6 +2847,8 @@ apiRouter.put('/inventory/items/:id', requireAnyPerm(PERMISSIONS.INVENTORY_ADJUS
       nextReorder,
       cost,
       nextWeightedAvg,
+      normLoc.locationScope,
+      JSON.stringify(normLoc.applicableLocationIds),
       itemId,
     );
 
@@ -2699,7 +2888,12 @@ apiRouter.put('/inventory/items/:id', requireAnyPerm(PERMISSIONS.INVENTORY_ADJUS
       safetyStock: nextSafety,
       alertsCreated,
     });
-    res.json({ ...updated, alerts_created: alertsCreated });
+    res.json({
+      ...updated,
+      location_scope: normLoc.locationScope,
+      applicable_location_ids: normLoc.applicableLocationIds,
+      alerts_created: alertsCreated,
+    });
   } catch (err: any) {
     res.status(400).json({ error: err.message });
   }
@@ -5744,6 +5938,8 @@ apiRouter.get('/reports/:type', requirePerm(PERMISSIONS.REPORTS_VIEW), (req, res
   const { type } = req.params;
   const from = typeof req.query.from === 'string' && req.query.from.trim() ? req.query.from.trim().slice(0, 10) : '';
   const to = typeof req.query.to === 'string' && req.query.to.trim() ? req.query.to.trim().slice(0, 10) : '';
+  const rawLoc = typeof req.query.locationId === 'string' ? req.query.locationId.trim() : '';
+  const locFilter = rawLoc && rawLoc !== 'ALL' ? rawLoc : '';
 
   const buildDateFilter = (expr: string) => {
     const clauses: string[] = [];
@@ -5761,6 +5957,10 @@ apiRouter.get('/reports/:type', requirePerm(PERMISSIONS.REPORTS_VIEW), (req, res
 
   if (type === 'sales') {
     const { clauses, args } = buildDateFilter('substr(s.sold_at, 1, 10)');
+    if (locFilter) {
+      clauses.push('s.location_id = ?');
+      args.push(locFilter);
+    }
     const whereSql = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
     res.json(
       db.prepare(`
@@ -5774,6 +5974,10 @@ apiRouter.get('/reports/:type', requirePerm(PERMISSIONS.REPORTS_VIEW), (req, res
   }
   if (type === 'inventory') {
     const { clauses, args } = buildDateFilter('substr(b.received_at, 1, 10)');
+    if (locFilter) {
+      clauses.push('b.location_id = ?');
+      args.push(locFilter);
+    }
     const joinFilter = clauses.length ? `AND ${clauses.join(' AND ')}` : '';
     res.json(
       db.prepare(`
@@ -5789,6 +5993,10 @@ apiRouter.get('/reports/:type', requirePerm(PERMISSIONS.REPORTS_VIEW), (req, res
   }
   if (type === 'expenses') {
     const { clauses, args } = buildDateFilter('substr(e.expense_date, 1, 10)');
+    if (locFilter) {
+      clauses.push('e.location_id = ?');
+      args.push(locFilter);
+    }
     const whereSql = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
     res.json(
       db.prepare(`
@@ -5802,6 +6010,10 @@ apiRouter.get('/reports/:type', requirePerm(PERMISSIONS.REPORTS_VIEW), (req, res
   }
   if (type === 'waste') {
     const { clauses, args } = buildDateFilter('substr(t.created_at, 1, 10)');
+    if (locFilter) {
+      clauses.push('t.location_id = ?');
+      args.push(locFilter);
+    }
     const extraWhere = clauses.length ? `AND ${clauses.join(' AND ')}` : '';
     res.json(
       db.prepare(`
@@ -5812,6 +6024,102 @@ apiRouter.get('/reports/:type', requirePerm(PERMISSIONS.REPORTS_VIEW), (req, res
         JOIN locations l ON l.id = t.location_id
         WHERE t.txn_type IN ('OUT_WASTE', 'OUT_SPOILAGE') ${extraWhere}
         ORDER BY t.created_at DESC
+      `).all(...args),
+    );
+    return;
+  }
+  if (type === 'purchases') {
+    const { clauses, args } = buildDateFilter('substr(po.ordered_at, 1, 10)');
+    if (locFilter) {
+      clauses.push('po.location_id = ?');
+      args.push(locFilter);
+    }
+    const whereSql = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    const orders = db.prepare(`
+      SELECT po.id, po.po_number, substr(po.ordered_at, 1, 19) AS ordered_at, l.name AS location, s.name AS supplier,
+             po.status, po.total_amount, substr(COALESCE(po.expected_at, ''), 1, 10) AS expected_at
+      FROM purchase_orders po
+      JOIN locations l ON l.id = po.location_id
+      JOIN suppliers s ON s.id = po.supplier_id
+      ${whereSql}
+      ORDER BY po.ordered_at DESC
+    `).all(...args) as any[];
+
+    const poItems = db.prepare(`
+      SELECT poi.purchase_order_id, poi.ordered_qty, poi.received_qty, i.name AS item_name, u.code AS uom_code
+      FROM purchase_order_items poi
+      JOIN inventory_items i ON i.id = poi.inventory_item_id
+      JOIN uoms u ON u.id = i.base_uom_id
+    `).all() as any[];
+
+    const invoices = db.prepare('SELECT purchase_order_id, status FROM supplier_invoices WHERE purchase_order_id IS NOT NULL').all() as any[];
+
+    const itemsByPo = new Map<string, any[]>();
+    for (const pi of poItems) {
+      const arr = itemsByPo.get(pi.purchase_order_id) || [];
+      arr.push(pi);
+      itemsByPo.set(pi.purchase_order_id, arr);
+    }
+    const invsByPo = new Map<string, any[]>();
+    for (const inv of invoices) {
+      const arr = invsByPo.get(inv.purchase_order_id) || [];
+      arr.push(inv);
+      invsByPo.set(inv.purchase_order_id, arr);
+    }
+
+    res.json(
+      orders.map((po) => {
+        const lines = itemsByPo.get(po.id) || [];
+        const linkedInvs = invsByPo.get(po.id) || [];
+        const allLinkedPaid = linkedInvs.length > 0 && linkedInvs.every((inv) => inv.status === 'PAID');
+        const resolvedStatus = po.status === 'RECEIVED' && allLinkedPaid ? 'PAID' : po.status;
+        const round2 = (n: number) => Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100;
+        const itemsSummary = lines
+          .map((pi) => `${pi.item_name} (${round2(pi.ordered_qty)}${pi.uom_code ? ` ${pi.uom_code}` : ''})`)
+          .join('; ');
+        return {
+          po_number: po.po_number,
+          ordered_at: po.ordered_at,
+          location: po.location,
+          supplier: po.supplier,
+          status: resolvedStatus,
+          items: itemsSummary,
+          ordered_qty: round2(lines.reduce((s, pi) => s + Number(pi.ordered_qty || 0), 0)),
+          received_qty: round2(lines.reduce((s, pi) => s + Number(pi.received_qty || 0), 0)),
+          total_amount: round2(po.total_amount),
+          expected_at: po.expected_at || '',
+        };
+      }),
+    );
+    return;
+  }
+  if (type === 'stock_transfers') {
+    const { clauses, args } = buildDateFilter('substr(st.created_at, 1, 10)');
+    if (locFilter) {
+      clauses.push('(st.from_location_id = ? OR st.to_location_id = ?)');
+      args.push(locFilter, locFilter);
+    }
+    const whereSql = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    res.json(
+      db.prepare(`
+        SELECT st.transfer_number,
+               substr(st.created_at, 1, 19) AS transfer_date,
+               lf.name AS from_location,
+               lt.name AS to_location,
+               COALESCE(i.name, '') AS ingredient,
+               COALESCE(sti.quantity, 0) AS qty,
+               COALESCE(u.code, '') AS uom,
+               COALESCE(sti.total_cost, 0) AS total_cost,
+               st.status,
+               COALESCE(st.notes, '') AS notes
+        FROM stock_transfers st
+        JOIN locations lf ON lf.id = st.from_location_id
+        JOIN locations lt ON lt.id = st.to_location_id
+        LEFT JOIN stock_transfer_items sti ON sti.transfer_id = st.id
+        LEFT JOIN inventory_items i ON i.id = sti.inventory_item_id
+        LEFT JOIN uoms u ON u.id = i.base_uom_id
+        ${whereSql}
+        ORDER BY st.created_at DESC
       `).all(...args),
     );
     return;
@@ -6176,3 +6484,121 @@ apiRouter.put('/settings/employees/:id', requireOwnerOrSuperAdmin, (req, res) =>
     res.status(400).json({ error: err.message });
   }
 });
+
+// ==========================================
+// 13. PRODUCT & INGREDIENT LOCATION APPLICABILITY
+// ==========================================
+apiRouter.get(
+  '/settings/location-applicability',
+  requireAnyPerm(
+    PERMISSIONS.SETTINGS_ADMIN,
+    PERMISSIONS.PRODUCT_MANAGE,
+    PERMISSIONS.INVENTORY_ADJUST,
+    PERMISSIONS.INVENTORY_VIEW,
+  ),
+  (_req, res) => {
+    const locations = db
+      .prepare('SELECT id, code, name, type, is_active FROM locations WHERE is_active = 1 ORDER BY type ASC, name ASC')
+      .all();
+    const products = getProductCostingList();
+    const rawItems = db
+      .prepare(`
+        SELECT i.*, u.code AS uom_code
+        FROM inventory_items i
+        JOIN uoms u ON u.id = i.base_uom_id
+        ORDER BY i.name ASC
+      `)
+      .all() as any[];
+    const inventoryItems = rawItems.map((item) => {
+      const normLoc = normalizeLocationApplicability(item);
+      return {
+        ...item,
+        location_scope: normLoc.locationScope,
+        applicable_location_ids: normLoc.applicableLocationIds,
+      };
+    });
+    res.json({ locations, products, inventoryItems });
+  },
+);
+
+apiRouter.put(
+  '/settings/location-applicability',
+  requireAnyPerm(PERMISSIONS.SETTINGS_ADMIN, PERMISSIONS.PRODUCT_MANAGE, PERMISSIONS.INVENTORY_ADJUST),
+  (req, res) => {
+    try {
+      const rawUpdates = Array.isArray(req.body?.updates) ? req.body.updates : [];
+      if (rawUpdates.length === 0) {
+        throw new Error('Provide at least one product or ingredient location update');
+      }
+
+      const activeLocRows = db.prepare('SELECT id FROM locations WHERE is_active = 1').all() as Array<{ id: string }>;
+      const validLocIds = new Set(activeLocRows.map((l) => l.id));
+
+      const hasProdUpdate = rawUpdates.some((u: any) => String(u?.targetType || '').toUpperCase() === 'PRODUCT');
+      const hasIngUpdate = rawUpdates.some((u: any) => String(u?.targetType || '').toUpperCase() === 'INGREDIENT');
+
+      const roleSet = new Set(['SUPER_ADMIN', 'BUSINESS_OWNER', 'OPERATIONS_MANAGER', 'FOOD_TRUCK_MANAGER']);
+      const isManagerRole = roleSet.has(req.authUser!.roleCode);
+      if (hasProdUpdate && !isManagerRole && !req.authUser!.permissions.includes(PERMISSIONS.PRODUCT_MANAGE)) {
+        res.status(403).json({ error: 'Missing permission to update product location applicability' });
+        return;
+      }
+      if (
+        hasIngUpdate &&
+        !isManagerRole &&
+        !req.authUser!.permissions.includes(PERMISSIONS.INVENTORY_ADJUST) &&
+        !req.authUser!.permissions.includes(PERMISSIONS.PRODUCT_MANAGE)
+      ) {
+        res.status(403).json({ error: 'Missing permission to update ingredient location applicability' });
+        return;
+      }
+
+      let updatedProducts = 0;
+      let updatedIngredients = 0;
+
+      db.transaction(() => {
+        const updProdStmt = db.prepare(
+          'UPDATE products SET location_scope = ?, applicable_location_ids_json = ? WHERE id = ?',
+        );
+        const updIngStmt = db.prepare(
+          'UPDATE inventory_items SET location_scope = ?, applicable_location_ids_json = ? WHERE id = ?',
+        );
+
+        for (const u of rawUpdates) {
+          const targetType = String(u?.targetType || '').trim().toUpperCase();
+          const id = String(u?.id || '').trim();
+          if (!id) continue;
+          const normLoc = normalizeLocationApplicability(
+            {
+              locationScope: u?.locationScope,
+              applicableLocationIds: u?.applicableLocationIds,
+            },
+            validLocIds,
+          );
+          const jsonStr = JSON.stringify(normLoc.applicableLocationIds);
+          if (targetType === 'PRODUCT') {
+            const r = updProdStmt.run(normLoc.locationScope, jsonStr, id);
+            if (r.changes > 0) updatedProducts += 1;
+          } else if (targetType === 'INGREDIENT') {
+            const r = updIngStmt.run(normLoc.locationScope, jsonStr, id);
+            if (r.changes > 0) updatedIngredients += 1;
+          }
+        }
+      })();
+
+      writeAuditLog(
+        req.authUser!.id,
+        req.authUser!.fullName,
+        'UPDATE_LOCATION_APPLICABILITY',
+        'LocationCatalogRule',
+        'batch',
+        { updatedProducts, updatedIngredients },
+      );
+
+      res.json({ ok: true, updatedProducts, updatedIngredients });
+    } catch (err: any) {
+      res.status(400).json({ error: err.message || 'Unable to save location applicability' });
+    }
+  },
+);
+

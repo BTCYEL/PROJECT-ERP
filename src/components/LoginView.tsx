@@ -166,10 +166,11 @@ export function LoginView({
   }, [firebaseUser]);
 
   const filteredOperators = useMemo(() => {
-    const visible = operators.filter((op) => !(op.is_google_owner && !op.has_pin));
+    const list = Array.isArray(operators) ? operators : [];
+    const visible = list.filter((op) => !(op?.is_google_owner && !op?.has_pin));
     if (pinLocationFilter === 'ALL') return visible;
     return visible.filter(
-      (op) => !op.assigned_location_id || op.assigned_location_id === pinLocationFilter,
+      (op) => !op?.assigned_location_id || op?.assigned_location_id === pinLocationFilter,
     );
   }, [operators, pinLocationFilter]);
 

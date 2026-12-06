@@ -22,6 +22,7 @@ import {
   Lock,
   ShieldAlert,
   Split,
+  AlertTriangle,
 } from 'lucide-react';
 import QRCode from 'qrcode';
 import { apiFetch, downloadCsv, formatPHP } from '../lib/api.ts';
@@ -58,8 +59,10 @@ import {
   SplitPaymentDraftRow,
 } from '../lib/splitPayment.ts';
 import { isRefundAuthorizerRole, requiresRefundSupervisorPin } from '../lib/refundAuth.ts';
+import { isItemApplicableToLocation } from '../lib/locationApplicability.ts';
 import { ReceiptPrintPreviewModal } from './ReceiptPrintPreviewModal.tsx';
 import { SplitPaymentModal } from './SplitPaymentModal.tsx';
+import { PosLowStockItem } from './LowStockToastStack.tsx';
 
 interface Props {
   mode: 'pos' | 'kds';
@@ -70,6 +73,7 @@ interface Props {
   onLocationsChanged?: () => Promise<void> | void;
   huddles?: DailyHuddleItem[];
   onAcknowledgeHuddle?: (huddleId: string) => Promise<void> | void;
+  onLowStockDetected?: (locationId: string, locationName: string, items: PosLowStockItem[]) => void;
 }
 
 interface CartLine {
@@ -106,6 +110,7 @@ export function PosAndKdsModule({
   onLocationsChanged,
   huddles,
   onAcknowledgeHuddle,
+  onLowStockDetected,
 }: Props) {
   const [localHuddles, setLocalHuddles] = useState<DailyHuddleItem[]>([]);
 
@@ -170,6 +175,7 @@ export function PosAndKdsModule({
   // Catalog & POS state
   const [categories, setCategories] = useState<any[]>([]);
   const [products, setProducts] = useState<any[]>([]);
+  const [loadedCatalogLocId, setLoadedCatalogLocId] = useState<string | null>(null);
   const [customers, setCustomers] = useState<any[]>([]);
   const [activeCat, setActiveCat] = useState('ALL');
   const [search, setSearch] = useState('');
@@ -333,15 +339,17 @@ export function PosAndKdsModule({
   }, [mode]);
 
   const loadPosData = async () => {
+    const targetLocId = posLocationId;
     try {
       const [catRes, histRes] = await Promise.all([
-        apiFetch('/pos/catalog'),
-        apiFetch(`/pos/sales${posLocationId ? `?locationId=${posLocationId}` : ''}`),
+        apiFetch(`/pos/catalog${targetLocId ? `?locationId=${encodeURIComponent(targetLocId)}` : ''}`),
+        apiFetch(`/pos/sales${targetLocId ? `?locationId=${encodeURIComponent(targetLocId)}` : ''}`),
       ]);
       setCategories(catRes.categories || []);
       setProducts(catRes.products || []);
       setCustomers(catRes.customers || []);
       setSalesHistory(histRes || []);
+      setLoadedCatalogLocId(targetLocId || 'ALL');
     } catch (e: any) {
       setFeedback({ type: 'err', msg: e.message });
     }
@@ -364,6 +372,25 @@ export function PosAndKdsModule({
     if (mode === 'pos') loadPosData();
     else loadKdsOrders();
   }, [mode, posLocationId]);
+
+  useEffect(() => {
+    if (mode !== 'pos' || !onLowStockDetected) return;
+    const expectedLocKey = posLocationId || 'ALL';
+    if (loadedCatalogLocId !== expectedLocKey) return;
+    const lowStockItems: PosLowStockItem[] = products
+      .filter((p) => typeof p.on_hand_servings === 'number' && p.on_hand_servings < 6)
+      .map((p) => ({
+        productId: p.id,
+        productName: p.name,
+        sku: p.sku,
+        onHandServings: p.on_hand_servings,
+        remainingStockQty: typeof p.finished_good_qty === 'number' ? p.finished_good_qty : p.on_hand_servings,
+        remainingStockUom: p.finished_good_uom || '',
+        stockItemName: p.finished_good_name || p.name,
+      }));
+    const locName = selectedLocationObj?.name || (posLocationId ? 'Selected Location' : 'All Locations');
+    onLowStockDetected(expectedLocKey, locName, lowStockItems);
+  }, [mode, posLocationId, loadedCatalogLocId, products, selectedLocationObj?.name, onLowStockDetected]);
 
   useEffect(() => {
     if (mode !== 'kds') return;
@@ -406,11 +433,12 @@ export function PosAndKdsModule({
 
   const filteredProducts = useMemo(() => {
     return products.filter((p) => {
+      const locOk = !posLocationId || isItemApplicableToLocation(p, posLocationId);
       const catOk = activeCat === 'ALL' || p.category_id === activeCat;
       const qOk = p.name.toLowerCase().includes(search.toLowerCase()) || p.sku.toLowerCase().includes(search.toLowerCase());
-      return catOk && qOk;
+      return locOk && catOk && qOk;
     });
-  }, [products, activeCat, search]);
+  }, [products, activeCat, search, posLocationId]);
 
   const openProductCustomizer = (product: any) => {
     if (!product.variants?.length && !product.modifiers?.length) {
@@ -1771,9 +1799,35 @@ export function PosAndKdsModule({
                       <p className="text-[11px] text-slate-500 dark:text-slate-400">{p.category_name} · {p.sku}</p>
                       <p className="mt-0.5 text-sm font-semibold text-slate-900 dark:text-slate-50 line-clamp-2">{p.name}</p>
                     </div>
-                    <p className="mt-2 font-mono tabular-nums text-base font-bold text-slate-900 dark:text-slate-50">
-                      {formatPHP(p.base_price)}
-                    </p>
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5">
+                      <p className="font-mono tabular-nums text-base font-bold text-slate-900 dark:text-slate-50">
+                        {formatPHP(p.base_price)}
+                      </p>
+                      {typeof p.on_hand_servings === 'number' && p.on_hand_servings < 6 && (() => {
+                        const remQty = typeof p.finished_good_qty === 'number' ? p.finished_good_qty : p.on_hand_servings;
+                        const remUnit = p.finished_good_uom ? ` ${p.finished_good_uom}` : ' left';
+                        const stockTitle = `${p.finished_good_name || p.name}: ${remQty}${remUnit} remaining at ${selectedLocationObj?.name || 'this location'}`;
+                        return (
+                          <span
+                            title={stockTitle}
+                            className={`animate-heartbeat inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] font-semibold shrink-0 ${
+                              p.on_hand_servings <= 0
+                                ? 'border-red-300 dark:border-red-700/80 bg-red-50 dark:bg-red-950/60 text-red-700 dark:text-red-300'
+                                : 'border-amber-300 dark:border-amber-700/80 bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
+                            }`}
+                          >
+                            <AlertTriangle
+                              className={`w-3.5 h-3.5 shrink-0 ${
+                                p.on_hand_servings <= 0
+                                  ? 'text-red-600 dark:text-red-400'
+                                  : 'text-amber-600 dark:text-amber-400'
+                              }`}
+                            />
+                            <span>Low Stock · {remQty}{remUnit}</span>
+                          </span>
+                        );
+                      })()}
+                    </div>
                   </div>
                 </button>
               ))}

@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Plus, Trash2, Save, AlertTriangle, Pencil, X, Upload, Utensils, Tag, BarChart3 } from 'lucide-react';
+import { Plus, Trash2, Save, AlertTriangle, Pencil, X, Upload, Utensils, Tag, BarChart3, SlidersHorizontal } from 'lucide-react';
 import { apiFetch, formatNum, formatPHP } from '../lib/api.ts';
+import { formatLocationScopeSummary, LocationScope, normalizeLocationApplicability } from '../lib/locationApplicability.ts';
 import { MenuEngineeringDashboard } from './MenuEngineeringDashboard.tsx';
 
 function resizeProductPhotoToDataUrl(file: File, maxDim = 560): Promise<string> {
@@ -47,9 +48,11 @@ function resizeProductPhotoToDataUrl(file: File, maxDim = 560): Promise<string> 
 export function ProductsBomModule({
   locations = [],
   activeLocationId,
+  onQuickAction,
 }: {
   locations?: any[];
   activeLocationId?: string;
+  onQuickAction?: (tab: string, action?: string) => void;
 } = {}) {
   const [activeView, setActiveView] = useState<'bom' | 'menu-engineering'>('bom');
   const [menuRefreshTick, setMenuRefreshTick] = useState(0);
@@ -62,7 +65,18 @@ export function ProductsBomModule({
   const [recipeLines, setRecipeLines] = useState<any[]>([]);
   const [editMeta, setEditMeta] = useState({ basePrice: 0, packagingCost: 0, directLaborCost: 0, targetFoodCostPct: 35, prepInstructions: '' });
   const [showCreate, setShowCreate] = useState(false);
-  const [newProd, setNewProd] = useState({ name: '', sku: '', categoryId: '', basePrice: '180', packagingCost: '10', directLaborCost: '15', expiryDate: '', imageUrl: '' });
+  const [newProd, setNewProd] = useState({
+    name: '',
+    sku: '',
+    categoryId: '',
+    basePrice: '180',
+    packagingCost: '10',
+    directLaborCost: '15',
+    expiryDate: '',
+    imageUrl: '',
+    locationScope: 'ALL' as LocationScope,
+    applicableLocationIds: [] as string[],
+  });
   const [editingProd, setEditingProd] = useState<any>(null);
   const [editProdForm, setEditProdForm] = useState({
     name: '',
@@ -77,6 +91,8 @@ export function ProductsBomModule({
     targetFoodCostPct: '35',
     expiryDate: '',
     isAvailable: true,
+    locationScope: 'ALL' as LocationScope,
+    applicableLocationIds: [] as string[],
     variants: [] as Array<{ id?: string; name: string; priceDelta: string; portionMultiplier: string }>,
     modifiers: [] as Array<{ id?: string; groupName: string; name: string; priceDelta: string }>,
   });
@@ -406,6 +422,8 @@ export function ProductsBomModule({
       ...p,
       categoryId: p.categoryId || categories[0]?.id || '',
       imageUrl: '',
+      locationScope: 'ALL',
+      applicableLocationIds: [],
     }));
     setShowCreate(true);
   };
@@ -421,6 +439,8 @@ export function ProductsBomModule({
           ...newProd,
           imageUrl: newProd.imageUrl || null,
           categoryId: newProd.categoryId || categories[0]?.id || '',
+          locationScope: newProd.locationScope,
+          applicableLocationIds: newProd.locationScope === 'SPECIFIC' ? newProd.applicableLocationIds : [],
           ingredients: inventoryItems[0]
             ? [{ inventoryItemId: inventoryItems[0].id, quantity: 100, uomId: inventoryItems[0].base_uom_id, wasteFactorPct: 2 }]
             : [],
@@ -429,7 +449,18 @@ export function ProductsBomModule({
       const createdName = newProd.name.trim();
       setShowCreate(false);
       setCatEditor(null);
-      setNewProd({ name: '', sku: '', categoryId: categories[0]?.id || '', basePrice: '180', packagingCost: '10', directLaborCost: '15', expiryDate: '', imageUrl: '' });
+      setNewProd({
+        name: '',
+        sku: '',
+        categoryId: categories[0]?.id || '',
+        basePrice: '180',
+        packagingCost: '10',
+        directLaborCost: '15',
+        expiryDate: '',
+        imageUrl: '',
+        locationScope: 'ALL',
+        applicableLocationIds: [],
+      });
       setMsg(`Created new menu product "${createdName}".`);
       await load(created.id);
     } catch (e: any) {
@@ -457,6 +488,7 @@ export function ProductsBomModule({
     setCatEditor(null);
     selectProduct(p);
     setEditingProd(p);
+    const rule = normalizeLocationApplicability(p);
     setEditProdForm({
       name: p.name || '',
       sku: p.sku || '',
@@ -470,6 +502,8 @@ export function ProductsBomModule({
       targetFoodCostPct: String(p.target_food_cost_pct ?? 35),
       expiryDate: p.expiry_date ? String(p.expiry_date).slice(0, 10) : '',
       isAvailable: p.is_available === 1,
+      locationScope: rule.locationScope,
+      applicableLocationIds: rule.applicableLocationIds,
       variants: (p.variants || []).map((v: any) => ({
         id: v.id,
         name: v.name || '',
@@ -506,6 +540,8 @@ export function ProductsBomModule({
           targetFoodCostPct: Number(editProdForm.targetFoodCostPct || 35),
           expiryDate: editProdForm.expiryDate || null,
           isAvailable: editProdForm.isAvailable,
+          locationScope: editProdForm.locationScope,
+          applicableLocationIds: editProdForm.locationScope === 'SPECIFIC' ? editProdForm.applicableLocationIds : [],
           variants: editProdForm.variants.map((v) => ({
             id: v.id,
             name: v.name,
@@ -623,6 +659,16 @@ export function ProductsBomModule({
           </div>
           {activeView === 'bom' && (
             <>
+              {onQuickAction && (
+                <button
+                  type="button"
+                  onClick={() => onQuickAction('settings', 'catalog-locations')}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                  Location Rules
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
@@ -691,6 +737,7 @@ export function ProductsBomModule({
                     <p className="text-sm font-semibold truncate">{p.name}</p>
                     <p className={`text-xs mt-0.5 truncate ${selected?.id === p.id ? 'text-slate-500 dark:text-slate-500' : 'text-slate-500 dark:text-slate-400'}`}>
                       {p.category_name}{p.category_show_in_pos === 0 ? ' (Hidden in POS)' : ''} · Food Cost {formatNum(p.costing.foodCostPct, 1)}% · Margin {formatNum(p.costing.marginPct, 1)}%
+                      {locations.length > 0 ? ` · ${formatLocationScopeSummary(p, locations)}` : ''}
                       {p.expiry_date ? ` · Exp: ${String(p.expiry_date).slice(0, 10)}` : ''}
                     </p>
                   </div>
@@ -750,6 +797,7 @@ export function ProductsBomModule({
                   <h2 className="font-display text-lg font-semibold text-slate-900 dark:text-slate-50">{selected.name}</h2>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
                     {selected.sku} · {selected.category_name}{selected.category_show_in_pos === 0 ? ' (Hidden in POS)' : ''} · {selected.tax_code}
+                    {locations.length > 0 ? ` · ${formatLocationScopeSummary(selected, locations)}` : ''}
                     {selected.expiry_date ? ` · Expiry: ${String(selected.expiry_date).slice(0, 10)}` : ''}
                   </p>
                 </div>
@@ -1165,6 +1213,62 @@ export function ProductsBomModule({
                 className="w-full rounded-lg border border-slate-200 dark:border-slate-800 px-3 py-2 text-xs font-mono"
               />
             </div>
+            {locations.length > 0 && (
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/70 p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">Truck &amp; Location Applicability</span>
+                  <select
+                    value={newProd.locationScope}
+                    onChange={(e) => {
+                      const nextScope = e.target.value === 'SPECIFIC' ? 'SPECIFIC' : 'ALL';
+                      setNewProd((p) => ({
+                        ...p,
+                        locationScope: nextScope,
+                        applicableLocationIds:
+                          nextScope === 'ALL'
+                            ? []
+                            : p.applicableLocationIds.length > 0
+                              ? p.applicableLocationIds
+                              : locations.map((l) => l.id),
+                      }));
+                    }}
+                    className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-[11px] font-medium"
+                  >
+                    <option value="ALL">All Trucks &amp; Commissary</option>
+                    <option value="SPECIFIC">Selected Locations Only</option>
+                  </select>
+                </div>
+                {newProd.locationScope === 'SPECIFIC' && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-1">
+                    {locations.map((loc) => {
+                      const checked = newProd.applicableLocationIds.includes(loc.id);
+                      return (
+                        <label
+                          key={loc.id}
+                          className="flex items-center gap-2 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-[11px] text-slate-700 dark:text-slate-200 cursor-pointer"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              const isOn = e.target.checked;
+                              setNewProd((p) => ({
+                                ...p,
+                                applicableLocationIds: isOn
+                                  ? Array.from(new Set([...p.applicableLocationIds, loc.id]))
+                                  : p.applicableLocationIds.filter((id) => id !== loc.id),
+                              }));
+                            }}
+                          />
+                          <span className="truncate">{loc.name}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
@@ -1456,6 +1560,62 @@ export function ProductsBomModule({
               />
               Available for sale in POS
             </label>
+
+            {locations.length > 0 && (
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/70 p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">Truck &amp; Location Applicability</span>
+                  <select
+                    value={editProdForm.locationScope}
+                    onChange={(e) => {
+                      const nextScope = e.target.value === 'SPECIFIC' ? 'SPECIFIC' : 'ALL';
+                      setEditProdForm((f) => ({
+                        ...f,
+                        locationScope: nextScope,
+                        applicableLocationIds:
+                          nextScope === 'ALL'
+                            ? []
+                            : f.applicableLocationIds.length > 0
+                              ? f.applicableLocationIds
+                              : locations.map((l) => l.id),
+                      }));
+                    }}
+                    className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-[11px] font-medium"
+                  >
+                    <option value="ALL">All Trucks &amp; Commissary</option>
+                    <option value="SPECIFIC">Selected Locations Only</option>
+                  </select>
+                </div>
+                {editProdForm.locationScope === 'SPECIFIC' && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-1">
+                    {locations.map((loc) => {
+                      const checked = editProdForm.applicableLocationIds.includes(loc.id);
+                      return (
+                        <label
+                          key={loc.id}
+                          className="flex items-center gap-2 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-[11px] text-slate-700 dark:text-slate-200 cursor-pointer"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              const isOn = e.target.checked;
+                              setEditProdForm((f) => ({
+                                ...f,
+                                applicableLocationIds: isOn
+                                  ? Array.from(new Set([...f.applicableLocationIds, loc.id]))
+                                  : f.applicableLocationIds.filter((id) => id !== loc.id),
+                              }));
+                            }}
+                          />
+                          <span className="truncate">{loc.name}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Variants / Sizes */}
             <div className="border-t border-slate-100 dark:border-slate-800/80 pt-3 space-y-2">

@@ -321,7 +321,8 @@ export function CashDrawerReconciliationReport({
 
   // Filtered records
   const filteredRecords = useMemo(() => {
-    return records.filter((r) => {
+    const list = Array.isArray(records) ? records : [];
+    return list.filter((r) => {
       if (selectedLocation !== 'ALL' && r.locationId !== selectedLocation) {
         return false;
       }

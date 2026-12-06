@@ -33,7 +33,7 @@ export function OperationsHrCrmModule({
   const [fleetData, setFleetData] = useState<any>(null);
   const [hrData, setHrData] = useState<any>(null);
   const [customers, setCustomers] = useState<any[]>([]);
-  const [reportType, setReportType] = useState<'sales' | 'inventory' | 'expenses' | 'waste'>('sales');
+  const [reportType, setReportType] = useState<'sales' | 'inventory' | 'expenses' | 'waste' | 'purchases' | 'stock_transfers'>('sales');
   const [reportFrom, setReportFrom] = useState('');
   const [reportTo, setReportTo] = useState('');
   const [locationFilter, setLocationFilter] = useState<string>(activeLocationId === 'ALL' ? '' : activeLocationId);
@@ -4692,15 +4692,22 @@ export function OperationsHrCrmModule({
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2 no-print">
             <div className="flex flex-wrap gap-2">
-              {(['sales', 'inventory', 'expenses', 'waste'] as const).map((rt) => (
+              {([
+                { id: 'sales', label: 'Sales Report' },
+                { id: 'inventory', label: 'Inventory Report' },
+                { id: 'expenses', label: 'Expenses Report' },
+                { id: 'waste', label: 'Waste Report' },
+                { id: 'purchases', label: 'Purchase Report' },
+                { id: 'stock_transfers', label: 'Stock Transfer Report' },
+              ] as const).map((rt) => (
                 <button
-                  key={rt}
-                  onClick={() => setReportType(rt)}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-medium capitalize border ${
-                    reportType === rt ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-950 border-slate-900 dark:border-slate-100' : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200'
+                  key={rt.id}
+                  onClick={() => setReportType(rt.id)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-medium border whitespace-nowrap shrink-0 ${
+                    reportType === rt.id ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-950 border-slate-900 dark:border-slate-100' : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200'
                   }`}
                 >
-                  {rt} Report
+                  {rt.label}
                 </button>
               ))}
             </div>
@@ -4716,7 +4723,7 @@ export function OperationsHrCrmModule({
             {reportRows.length === 0 ? (
               <p className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">
                 {hasActiveFilter
-                  ? `No ${reportType} records matched ${selectedLocationName}${reportFrom || reportTo ? ' in the selected date range' : ''}.`
+                  ? `No ${reportType.replace(/_/g, ' ')} records matched ${selectedLocationName}${reportFrom || reportTo ? ' in the selected date range' : ''}.`
                   : 'No rows recorded for this report yet.'}
               </p>
             ) : (

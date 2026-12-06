@@ -74,6 +74,7 @@ import { PublicDigitalReceiptView } from './components/PublicDigitalReceiptView.
 import { CustomerLoyaltyKiosk } from './components/CustomerLoyaltyKiosk.tsx';
 import { DailyHuddleBanner } from './components/DailyHuddleBanner.tsx';
 import { ThemeToggle } from './components/ThemeToggle.tsx';
+import { LowStockToastStack, PosLowStockItem } from './components/LowStockToastStack.tsx';
 
 const IDLE_LOCK_STORAGE_KEY = 'maximus_bbq_idle_lock_mins';
 
@@ -144,7 +145,9 @@ function canAccessSettingsModule(u: AuthUser): boolean {
     u.roleCode === 'BUSINESS_OWNER' ||
     u.roleCode === 'OPERATIONS_MANAGER' ||
     u.roleCode === 'FOOD_TRUCK_MANAGER' ||
-    u.permissions.includes(PERMISSIONS.POS_SELL)
+    u.permissions.includes(PERMISSIONS.POS_SELL) ||
+    u.permissions.includes(PERMISSIONS.PRODUCT_MANAGE) ||
+    u.permissions.includes(PERMISSIONS.INVENTORY_ADJUST)
   );
 }
 
@@ -187,6 +190,48 @@ function AppShell() {
   const [terminalAuthState, setTerminalAuthState] = useState<'idle' | 'authenticating' | 'ready' | 'needs_pairing' | 'not_configured' | 'error'>('idle');
   const [terminalAuthMessage, setTerminalAuthMessage] = useState('');
   const silentAuthAttemptedRef = useRef(false);
+  const lastBrowserNotifiedSigRef = useRef<string>('');
+  const [posLowStockAlert, setPosLowStockAlert] = useState<{
+    locationId: string;
+    locationName: string;
+    items: PosLowStockItem[];
+    signature: string;
+  } | null>(null);
+  const [dismissedLowStockSig, setDismissedLowStockSig] = useState<string>('');
+
+  const handlePosLowStockDetected = useCallback(
+    (locationId: string, locationName: string, items: PosLowStockItem[]) => {
+      if (!items || items.length === 0) {
+        setPosLowStockAlert((prev) => (prev && prev.locationId === locationId ? null : prev));
+        setDismissedLowStockSig((prev) => (prev.startsWith(`${locationId}::`) ? '' : prev));
+        return;
+      }
+      const sorted = [...items].sort((a, b) => a.productId.localeCompare(b.productId));
+      const sig = `${locationId}::${sorted.map((i) => `${i.productId}:${i.onHandServings}`).join('|')}`;
+      setPosLowStockAlert((prev) => {
+        if (prev && prev.signature === sig && prev.locationName === locationName) return prev;
+        return { locationId, locationName, items: sorted, signature: sig };
+      });
+      if (lastBrowserNotifiedSigRef.current !== sig) {
+        lastBrowserNotifiedSigRef.current = sig;
+        try {
+          if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
+            const summary = sorted
+              .slice(0, 3)
+              .map((i) => `${i.productName} (${i.remainingStockQty}${i.remainingStockUom ? ` ${i.remainingStockUom}` : ''} left)`)
+              .join(', ');
+            new Notification(`Low Stock — ${locationName}`, {
+              body: sorted.length > 3 ? `${summary} +${sorted.length - 3} more` : summary,
+              tag: `pos-low-stock-${locationId}`,
+            });
+          }
+        } catch {
+          // Browser Notification API may be restricted inside iframes; floating toast remains visible
+        }
+      }
+    },
+    [],
+  );
   const [idleTimeoutMins, setIdleTimeoutMins] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem(IDLE_LOCK_STORAGE_KEY));
@@ -297,6 +342,9 @@ function AppShell() {
       if (!fbUser) {
         setUser(null);
         setIsLocked(false);
+        setPosLowStockAlert(null);
+        setDismissedLowStockSig('');
+        lastBrowserNotifiedSigRef.current = '';
         resetFirebaseSyncCache();
         const triggeredSilentLogin = await refreshTerminalEnvironment(false);
         if (!triggeredSilentLogin) {
@@ -1054,6 +1102,7 @@ function AppShell() {
                 onLocationsChanged={loadWorkspaceContext}
                 huddles={dailyHuddles}
                 onAcknowledgeHuddle={acknowledgeHuddle}
+                onLowStockDetected={handlePosLowStockDetected}
               />
             )}
             {currentTab === 'kds' && (
@@ -1069,7 +1118,11 @@ function AppShell() {
               />
             )}
             {currentTab === 'products' && (
-              <ProductsBomModule locations={locations} activeLocationId={activeLocationId} />
+              <ProductsBomModule
+                locations={locations}
+                activeLocationId={activeLocationId}
+                onQuickAction={handleQuickAction}
+              />
             )}
             {currentTab === 'inventory' && (
               <InventoryModule
@@ -1079,6 +1132,7 @@ function AppShell() {
                 onLocationChange={setActiveLocationId}
                 onNotificationsChanged={() => void loadNotifications(activeLocationId)}
                 onNavigate={setActiveTab}
+                onQuickAction={handleQuickAction}
                 quickAction={pendingQuickAction?.tab === 'inventory' ? pendingQuickAction : null}
                 onQuickActionHandled={() => setPendingQuickAction(null)}
               />
@@ -1144,6 +1198,8 @@ function AppShell() {
                 currentUser={user}
                 onProfileUpdated={refreshCurrentUser}
                 terminalStatus={terminalStatus}
+                quickAction={pendingQuickAction?.tab === 'settings' ? pendingQuickAction : null}
+                onQuickActionHandled={() => setPendingQuickAction(null)}
                 onTerminalStateChanged={async (retrySilentAuth) => {
                   silentAuthAttemptedRef.current = false;
                   await refreshTerminalEnvironment(Boolean(retrySilentAuth));
@@ -1168,6 +1224,24 @@ function AppShell() {
           onPunchSuccess={loadAttendanceKiosk}
           onAutoEnrollSuccess={loadAttendanceKiosk}
         />
+
+        {posLowStockAlert &&
+          posLowStockAlert.items.length > 0 &&
+          posLowStockAlert.signature !== dismissedLowStockSig && (
+            <LowStockToastStack
+              locationName={posLowStockAlert.locationName}
+              items={posLowStockAlert.items}
+              onDismiss={() => setDismissedLowStockSig(posLowStockAlert.signature)}
+              onOpenInventory={
+                user.permissions.includes(PERMISSIONS.INVENTORY_VIEW)
+                  ? () => {
+                      setActiveTab('inventory');
+                      setDismissedLowStockSig(posLowStockAlert.signature);
+                    }
+                  : undefined
+              }
+            />
+          )}
 
         {isLocked && (
           <SessionLockModal
